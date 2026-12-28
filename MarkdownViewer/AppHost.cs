@@ -51,7 +51,7 @@ public static class AppHost
         var app = builder.Build();
 
         // Markdown may contain raw HTML. Only our own script files may run, so opening an untrusted
-        // document can't script the API below (which can overwrite and delete files).
+        // document can't script the API below (which can overwrite files).
         app.Use((context, next) =>
         {
             context.Response.Headers.ContentSecurityPolicy =
@@ -81,6 +81,7 @@ public static class AppHost
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return Error(404, "File or folder not found."); }
         catch (FileChangedException ex) { return Results.Json(new { error = ex.Message, changedOnDisk = true }, statusCode: 409); }
         catch (UnauthorizedAccessException) { return Error(403, "Access denied. The file may be read-only."); }
+        catch (InvalidDataException ex) { return Error(422, ex.Message); }
         catch (IOException ex) { return Error(409, ex.Message); }
         catch (ArgumentException ex) { return Error(400, ex.Message); } // Markdig: nesting too deep
     }
@@ -93,7 +94,7 @@ public static class AppHost
         api.AddEndpointFilter(HandleErrors);
 
         // --- Workspace tree -------------------------------------------------------
-        api.MapGet("/tree", (WorkspaceService ws) => Results.Ok(ws.BuildTree()));
+        api.MapGet("/tree", (string? path, WorkspaceService ws) => Results.Ok(ws.BuildTree(ws.ResolveSafePath(path))));
 
         // --- Open a file: raw content + rendered HTML + TOC -----------------------
         api.MapGet("/file", async (string path, WorkspaceService ws, MarkdownRenderer md) =>
@@ -102,9 +103,8 @@ public static class AppHost
             if (!WorkspaceService.IsMarkdownFile(abs))
                 return Error(400, "Only .md/.markdown/.mdx files can be opened.");
 
-            // Stat before reading: if the file changes in between, the next save reports a conflict.
-            var info = new FileInfo(abs);
-            var modified = info.LastWriteTimeUtc;
+            // Before reading: if the file changes in between, the next save reports a conflict.
+            var modified = File.GetLastWriteTimeUtc(abs);
             var raw = await ws.ReadFileAsync(abs);
             var (html, headings, wordCount) = md.Render(raw);
 
@@ -115,7 +115,6 @@ public static class AppHost
                 Html: html,
                 Headings: headings,
                 ModifiedUtc: modified,
-                SizeBytes: info.Length,
                 WordCount: wordCount));
         });
 
@@ -150,33 +149,19 @@ public static class AppHost
             return Results.Ok(new RenderResponse(html, headings, wordCount));
         });
 
-        // --- Create a new file or folder -------------------------------------------
+        // --- Create a new file -----------------------------------------------------
         api.MapPost("/entries", (CreateRequest body, WorkspaceService ws) =>
         {
-            if (body.Type is not ("file" or "dir"))
-                return Error(400, "Type must be \"file\" or \"dir\".");
-
             var abs = ws.ResolveSafePath(body.Path);
-            if (body.Type == "file" && !WorkspaceService.IsMarkdownFile(abs))
+            if (!WorkspaceService.IsMarkdownFile(abs))
                 return Error(400, "New files must end in .md, .markdown, or .mdx.");
 
-            ws.CreateEntry(abs, body.Type);
+            ws.CreateFile(abs);
             return Results.Ok(new { path = ws.ToRelative(abs) });
-        });
-
-        // --- Delete a file or folder -------------------------------------------------
-        api.MapDelete("/entries", (string path, WorkspaceService ws) =>
-        {
-            var abs = ws.ResolveSafePath(path);
-            if (abs == ws.RootPath)
-                return Error(400, "Cannot delete the workspace root.");
-
-            ws.Delete(abs);
-            return Results.Ok(new { deleted = path });
         });
 
         // --- Full-text search across the workspace ----------------------------------
         api.MapGet("/search", (string q, WorkspaceService ws, CancellationToken cancel) =>
-            string.IsNullOrWhiteSpace(q) ? [] : ws.Search(q.Trim(), cancel));
+            string.IsNullOrWhiteSpace(q) ? new SearchResult([], false) : ws.Search(q.Trim(), cancel));
     }
 }

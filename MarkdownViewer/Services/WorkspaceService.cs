@@ -20,6 +20,13 @@ public class WorkspaceService
     private static readonly string[] AllowedExtensions = [".md", ".markdown", ".mdx"];
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
+    // Strict, so a character the old encoding can't store fails the save instead of turning into "?".
+    private static readonly Encoding Ansi = CodePagesEncodingProvider.Instance.GetEncoding(
+        1252, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback)!;
+
+    private static readonly TimeSpan TreeScanTime = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan SearchTime = TimeSpan.FromSeconds(10);
+
     // The defaults skip hidden/system entries and folders we have no permission to read.
     private static readonly EnumerationOptions Enumeration = new();
 
@@ -80,47 +87,43 @@ public class WorkspaceService
         return rel == "." ? "" : rel;
     }
 
-    public FileNode BuildTree() => BuildNode(new DirectoryInfo(_rootPath), "");
+    /// <summary>
+    /// Builds the tree below a folder. When that takes too long (a home folder, a whole drive), the
+    /// folders not reached yet get null children, and the client asks for them when they are opened.
+    /// </summary>
+    public FileNode BuildTree(string absolutePath) =>
+        BuildNode(new DirectoryInfo(absolutePath), ToRelative(absolutePath), DateTime.UtcNow + TreeScanTime);
 
-    private static FileNode BuildNode(DirectoryInfo dir, string relativePath)
+    private static FileNode BuildNode(DirectoryInfo dir, string relativePath, DateTime deadline)
     {
-        var dirs = new List<FileNode>();
-        var files = new List<FileNode>();
-
-        // One enumeration per folder; Windows returns size and timestamps with it, so no extra stat per file.
-        foreach (var info in dir.EnumerateFileSystemInfos("*", Enumeration))
+        var children = new List<FileNode>();
+        foreach (var (info, path) in List(dir, relativePath))
         {
-            var path = relativePath.Length == 0 ? info.Name : $"{relativePath}/{info.Name}";
-
-            if (info is DirectoryInfo sub)
+            if (info is not DirectoryInfo sub)
+                children.Add(new FileNode { Name = info.Name, Path = path });
+            else if (DateTime.UtcNow > deadline)
+                children.Add(new FileNode { Name = info.Name, Path = path, Type = "dir" });
+            else
             {
-                if (sub.Name.StartsWith('.') || IsLink(sub)) continue;
                 try
                 {
-                    var child = BuildNode(sub, path);
-                    if (child.Children!.Count > 0) dirs.Add(child);
+                    var child = BuildNode(sub, path, deadline);
+                    if (child.Children!.Count > 0) children.Add(child);
                 }
                 catch (IOException) { /* folder vanished or went offline mid-scan; show the rest */ }
             }
-            else if (IsMarkdownFile(info.Name) && !IsLink(info))
-            {
-                files.Add(new FileNode
-                {
-                    Name = info.Name,
-                    Path = path,
-                    Type = "file",
-                    SizeBytes = ((FileInfo)info).Length,
-                    ModifiedUtc = info.LastWriteTimeUtc
-                });
-            }
         }
 
-        static int ByName(FileNode a, FileNode b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name);
-        dirs.Sort(ByName);
-        files.Sort(ByName);
-
-        return new FileNode { Name = dir.Name, Path = relativePath, Type = "dir", Children = [.. dirs, .. files] };
+        return new FileNode { Name = dir.Name, Path = relativePath, Type = "dir", Children = children };
     }
+
+    /// <summary>The subfolders, then the markdown files, that the app shows for one folder.</summary>
+    private static IEnumerable<(FileSystemInfo Info, string RelativePath)> List(DirectoryInfo dir, string relativePath) =>
+        dir.EnumerateFileSystemInfos("*", Enumeration)
+            .Where(i => (i is DirectoryInfo ? !i.Name.StartsWith('.') : IsMarkdownFile(i.Name)) && !IsLink(i))
+            .OrderBy(i => i is not DirectoryInfo)
+            .ThenBy(i => i.Name, StringComparer.OrdinalIgnoreCase)
+            .Select(i => (i, relativePath.Length == 0 ? i.Name : $"{relativePath}/{i.Name}"));
 
     public async Task<string> ReadFileAsync(string absolutePath)
     {
@@ -142,7 +145,16 @@ public class WorkspaceService
 
         var exists = File.Exists(absolutePath);
         var encoding = exists ? DetectEncoding(await File.ReadAllBytesAsync(absolutePath)) : StrictUtf8;
-        if (encoding == Encoding.Latin1 && content.Any(c => c > 0xFF)) encoding = StrictUtf8;
+        byte[] bytes;
+        try { bytes = [.. encoding.Preamble, .. encoding.GetBytes(content)]; }
+        catch (EncoderFallbackException e)
+        {
+            // Converting the file instead could store wrongly decoded text for good.
+            var character = e.CharUnknown != 0 ? e.CharUnknown.ToString() : $"{e.CharUnknownHigh}{e.CharUnknownLow}";
+            throw new InvalidDataException(
+                $"Not saved: this file uses an old text format that can't store \"{character}\". " +
+                "Remove that character, or copy the text into a new file.");
+        }
 
         // Write a sibling file and swap it in, so a crash or full disk can't leave a half-written document.
         var directory = Path.GetDirectoryName(absolutePath)!;
@@ -150,7 +162,7 @@ public class WorkspaceService
         var temp = Path.Combine(directory, $".{Guid.NewGuid():N}.tmp");
         try
         {
-            await File.WriteAllTextAsync(temp, content, encoding);
+            await File.WriteAllBytesAsync(temp, bytes);
             if (exists) File.Replace(temp, absolutePath, null);
             else File.Move(temp, absolutePath);
         }
@@ -168,66 +180,77 @@ public class WorkspaceService
         if (bytes.AsSpan().StartsWith(Encoding.Unicode.Preamble)) return Encoding.Unicode;
         if (bytes.AsSpan().StartsWith(Encoding.BigEndianUnicode.Preamble)) return Encoding.BigEndianUnicode;
 
-        // Latin1 maps every byte to a character and back, so saving a legacy ANSI file can't corrupt it.
-        return System.Text.Unicode.Utf8.IsValid(bytes) ? StrictUtf8 : Encoding.Latin1;
+        // 1252 maps every byte to a character and back, so even a wrong guess here saves unedited text unchanged.
+        return System.Text.Unicode.Utf8.IsValid(bytes) ? StrictUtf8 : Ansi;
     }
 
-    public void CreateEntry(string absolutePath, string type)
+    public void CreateFile(string absolutePath)
     {
-        if (type == "dir")
-        {
-            Directory.CreateDirectory(absolutePath);
-            return;
-        }
-
         if (Path.Exists(absolutePath)) throw new IOException("A file or folder with that name already exists.");
         Directory.CreateDirectory(Path.GetDirectoryName(absolutePath)!);
         using var writer = new StreamWriter(new FileStream(absolutePath, FileMode.CreateNew));
         writer.Write($"# {Path.GetFileNameWithoutExtension(absolutePath)}\n\n");
     }
 
-    public void Delete(string absolutePath)
-    {
-        if (Directory.Exists(absolutePath)) Directory.Delete(absolutePath, recursive: true);
-        else if (File.Exists(absolutePath)) File.Delete(absolutePath);
-        else throw new FileNotFoundException("Not found.", absolutePath);
-    }
-
     /// <summary>Finds lines and file names containing <paramref name="query"/>, over the same files the tree shows.</summary>
-    public List<SearchHit> Search(string query, CancellationToken cancel)
+    public SearchResult Search(string query, CancellationToken cancel)
     {
-        const int maxHits = 50;
-        return Files(BuildTree())
-            .AsParallel().AsOrdered().WithCancellation(cancel)
-            .SelectMany(file => SearchFile(file, query))
-            .Take(maxHits)
-            .ToList();
-    }
+        const int maxHits = 50, filesPerBatch = 256;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        timeout.CancelAfter(SearchTime);
 
-    private static IEnumerable<FileNode> Files(FileNode node) =>
-        node.Children is null ? [node] : node.Children.SelectMany(Files);
-
-    private List<SearchHit> SearchFile(FileNode file, string query)
-    {
-        const int maxHitsPerFile = 3;
-        var inTitle = file.Name.Contains(query, StringComparison.OrdinalIgnoreCase);
         var hits = new List<SearchHit>();
         try
         {
-            var lineNumber = 0;
-            foreach (var line in File.ReadLines(Path.Combine(_rootPath, file.Path)))
+            foreach (var batch in MarkdownFiles(new DirectoryInfo(_rootPath), "", timeout.Token).Chunk(filesPerBatch))
             {
-                lineNumber++;
+                hits.AddRange(batch.AsParallel().AsOrdered().WithCancellation(timeout.Token)
+                    .SelectMany(file => SearchFile(file.Info, file.RelativePath, query)));
+                if (hits.Count >= maxHits) break;
+            }
+        }
+        catch (OperationCanceledException) when (!cancel.IsCancellationRequested)
+        {
+            return new SearchResult([.. hits.Take(maxHits)], Incomplete: true);
+        }
+        return new SearchResult([.. hits.Take(maxHits)], Incomplete: false);
+    }
+
+    private static IEnumerable<(FileSystemInfo Info, string RelativePath)> MarkdownFiles(
+        DirectoryInfo dir, string relativePath, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+
+        List<(FileSystemInfo Info, string RelativePath)> entries;
+        try { entries = List(dir, relativePath).ToList(); }
+        catch (IOException) { yield break; } // folder vanished or went offline; search the rest
+
+        foreach (var entry in entries)
+        {
+            if (entry.Info is not DirectoryInfo sub) yield return entry;
+            else foreach (var file in MarkdownFiles(sub, entry.RelativePath, cancel)) yield return file;
+        }
+    }
+
+    private static List<SearchHit> SearchFile(FileSystemInfo file, string relativePath, string query)
+    {
+        const int maxHitsPerFile = 3;
+        var hits = new List<SearchHit>();
+        try
+        {
+            foreach (var line in File.ReadLines(file.FullName))
+            {
                 var at = line.IndexOf(query, StringComparison.OrdinalIgnoreCase);
                 if (at < 0) continue;
 
-                hits.Add(new SearchHit(file.Path, file.Name, Snippet(line, at), lineNumber, inTitle));
+                hits.Add(new SearchHit(relativePath, file.Name, Snippet(line, at)));
                 if (hits.Count == maxHitsPerFile) break;
             }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { /* locked or deleted: skip it */ }
 
-        if (inTitle && hits.Count == 0) hits.Add(new SearchHit(file.Path, file.Name, "", 0, true));
+        if (hits.Count == 0 && file.Name.Contains(query, StringComparison.OrdinalIgnoreCase))
+            hits.Add(new SearchHit(relativePath, file.Name, ""));
         return hits;
     }
 

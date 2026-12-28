@@ -135,6 +135,10 @@ html[data-theme="slate"] {
   *, *::before, *::after { animation-duration: 0.001ms !important; transition-duration: 0.001ms !important; }
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  .reader { scroll-behavior: smooth; }
+}
+
 * { box-sizing: border-box; }
 
 [hidden] { display: none !important; }
@@ -480,6 +484,7 @@ button {
 
 .main {
   grid-area: main;
+  contain: layout paint; /* a "position: fixed" element in a document can't cover the rest of the app */
   min-width: 0;
   min-height: 0;
   overflow: hidden;
@@ -808,6 +813,6 @@ button {
 
 @media print {
   .sidebar, .topbar, .toc, .scrim, .toast, .heading-anchor, .editor-pane__source, .pane-label { display: none !important; }
-  .app, .main, .reader, .editor-pane, .editor-pane__preview { display: block; height: auto; overflow: visible; }
+  .app, .main, .reader, .editor-pane, .editor-pane__preview { display: block; height: auto; overflow: visible; contain: none; }
   .reader__inner { max-width: none; padding: 0; }
 }

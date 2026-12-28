@@ -207,7 +207,11 @@
       desktopHost.postMessage({ type: "open-file" });
     });
     // The window has already asked the user; don't let beforeunload ask a second time.
-    window.addEventListener("discard-changes", () => setDirty(false));
+    // Reload as well, so the discarded text doesn't stay on screen looking like it is still being edited.
+    window.addEventListener("discard-changes", () => {
+      setDirty(false);
+      openFile(state.path);
+    });
   }
 
   // ==========================================================================
@@ -287,6 +291,8 @@
     // Images in a <template> don't load, so relative paths can be fixed before the first request.
     const template = document.createElement("template");
     template.innerHTML = html;
+    // These act on the whole page: <meta http-equiv=refresh> navigates away, styles can hide our own buttons.
+    template.content.querySelectorAll("meta, style, link").forEach((el) => el.remove());
     template.content.querySelectorAll("img[src], video[src], audio[src], source[src]").forEach((el) => {
       const link = resolveWorkspaceLink(el.getAttribute("src"));
       if (link) el.setAttribute("src", `${API}/asset?path=${encodeURIComponent(link.path)}`);
@@ -299,7 +305,7 @@
     runMath(container).catch(console.warn);
   }
 
-  function scrollToAnchor(id, behavior = "smooth") {
+  function scrollToAnchor(id, behavior) {
     // Look inside the document only: a heading called "Main" or "Toc" shares its id with our own layout.
     els.main.querySelector(`.prose #${CSS.escape(id)}`)?.scrollIntoView({ behavior, block: "start" });
   }
@@ -337,13 +343,34 @@
     renderTree();
   }
 
-  /** Expands the folders above the open file, refreshing the tree first if the file is new. */
+  async function loadChildren(node) {
+    node.children ??= (await api(`/tree?path=${encodeURIComponent(node.path)}`)).children;
+  }
+
+  /** Opens every folder above `path`. Returns false if the tree doesn't contain that file. */
+  async function expandTo(path) {
+    const parts = path.split("/");
+    let node = treeData;
+    for (let i = 1; i <= parts.length; i++) {
+      const childPath = parts.slice(0, i).join("/");
+      node = node?.children?.find((child) => child.path === childPath);
+      if (!node) return false;
+      if (node.type === "dir") {
+        openDirs.add(childPath);
+        await loadChildren(node);
+      }
+    }
+    return true;
+  }
+
+  /** Shows the open file in the tree, refreshing the tree first if the file is new. */
   async function revealActiveFile() {
-    const contains = (node) => node.path === state.path || !!node.children?.some(contains);
+    const path = state.path;
     await treeReady;
-    if (!treeData || !contains(treeData)) treeData = await api("/tree");
-    const parts = state.path.split("/");
-    for (let i = 1; i < parts.length; i++) openDirs.add(parts.slice(0, i).join("/"));
+    if (!(await expandTo(path))) {
+      treeData = await api("/tree");
+      await expandTo(path);
+    }
     renderTree();
     els.treeContainer.querySelector(".is-active")?.scrollIntoView({ block: "nearest" });
   }
@@ -386,7 +413,17 @@
     row.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); row.click(); } });
 
     li.appendChild(row);
-    if (isOpen) li.appendChild(renderNodeChildren(node));
+    if (isOpen && node.children) li.appendChild(renderNodeChildren(node));
+    else if (isOpen) {
+      loadChildren(node)
+        .catch((e) => { openDirs.delete(node.path); showToast(e.message, true); })
+        .then(() => {
+          const hadFocus = li.contains(document.activeElement);
+          const updated = renderDirNode(node);
+          li.replaceWith(updated);
+          if (hadFocus) updated.firstChild.focus({ preventScroll: true });
+        });
+    }
     return li;
   }
 
@@ -408,9 +445,10 @@
   // Search
   // ==========================================================================
 
-  let searchId = 0;
+  let searchAbort = null;
   const runSearch = debounce(async (input) => {
-    const id = ++searchId;
+    searchAbort?.abort(); // also stops the server from reading more files for the old query
+    const { signal } = searchAbort = new AbortController();
     const query = input.trim();
     if (!query) {
       els.searchResults.hidden = true;
@@ -421,10 +459,11 @@
     els.searchResults.hidden = false;
 
     try {
-      const hits = await api(`/search?q=${encodeURIComponent(query)}`);
-      if (id === searchId) renderSearchResults(hits, query); // a newer search may already be running
+      const { hits, incomplete } = await api(`/search?q=${encodeURIComponent(query)}`, { signal });
+      renderSearchResults(hits, query);
+      if (incomplete) showToast("This folder is very large, so not every file was searched.");
     } catch (e) {
-      if (id !== searchId) return;
+      if (signal.aborted) return;
       els.searchResults.innerHTML = `<div class="empty-state" style="padding:var(--space-4)"><p>${escapeHtml(e.message)}</p></div>`;
     }
   }, 220);
@@ -565,7 +604,7 @@
       renderViewShell();
       renderProse(els.main.querySelector(".prose"), data.html);
       buildToc(data.headings);
-      if (anchor) scrollToAnchor(anchor, "auto");
+      if (anchor) scrollToAnchor(anchor, "instant");
 
       updateTopbar(data);
       document.title = `${data.name} — Markdown Viewer`;
@@ -576,6 +615,7 @@
       revealActiveFile().catch(console.warn);
       return true;
     } catch (e) {
+      if (cmInstance) updateDirty(); // the editor stays open, so its edits count as unsaved again
       showToast(e.message, true);
       return false;
     }
@@ -723,7 +763,7 @@
     const path = prompt("Path for the new file (e.g. notes/idea.md):", "untitled.md");
     if (!path) return;
     try {
-      const result = await api("/entries", { method: "POST", body: JSON.stringify({ path, type: "file" }) });
+      const result = await api("/entries", { method: "POST", body: JSON.stringify({ path }) });
       if (await openFile(result.path)) enterEditMode();
       else loadTree().catch(console.warn); // created, but the user stayed on the current document
     } catch (e) {

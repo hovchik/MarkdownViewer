@@ -7,8 +7,7 @@ public class FileNode
     /// <summary>Path relative to the workspace root, using forward slashes.</summary>
     public string Path { get; set; } = "";
     public string Type { get; set; } = "file"; // "file" | "dir"
-    public long? SizeBytes { get; set; }
-    public DateTime? ModifiedUtc { get; set; }
+    /// <summary>Null for files, and for folders too deep in a large workspace to have been scanned yet.</summary>
     public List<FileNode>? Children { get; set; }
 }
 
@@ -16,7 +15,7 @@ public class FileNode
 public record Heading(string Id, string Text, int Level);
 
 /// <summary>Full payload returned when opening a file: raw source + rendered HTML + TOC.</summary>
-public record FileContent(string Path, string Name, string RawContent, string Html, List<Heading> Headings, DateTime ModifiedUtc, long SizeBytes, int WordCount);
+public record FileContent(string Path, string Name, string RawContent, string Html, List<Heading> Headings, DateTime ModifiedUtc, int WordCount);
 
 /// <summary>Request body for rendering arbitrary markdown text (used for live preview while editing).</summary>
 public record RenderRequest(string? Content);
@@ -29,7 +28,10 @@ public record RenderResponse(string Html, List<Heading> Headings, int WordCount)
 /// </summary>
 public record SaveRequest(string? Content, DateTime? BaseModifiedUtc = null);
 
-/// <summary>Request body for creating a new file or folder.</summary>
-public record CreateRequest(string Path, string Type); // type: "file" | "dir"
+/// <summary>Request body for creating a new file.</summary>
+public record CreateRequest(string Path);
 
-public record SearchHit(string Path, string Name, string Snippet, int Line, bool MatchedInTitle);
+public record SearchHit(string Path, string Name, string Snippet);
+
+/// <summary>Incomplete is true when the search ran out of time before reading every file.</summary>
+public record SearchResult(List<SearchHit> Hits, bool Incomplete);

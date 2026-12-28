@@ -34,10 +34,6 @@
         <SolidColorBrush x:Key="Menu.HighlightBg" Color="#15803D" />
         <SolidColorBrush x:Key="Menu.DisabledFg" Color="#8B98AC" />
 
-        <Style x:Key="MenuItemIconContainer" TargetType="ContentControl">
-            <Setter Property="Width" Value="20" />
-        </Style>
-
         <ControlTemplate x:Key="TopLevelMenuItemTemplate" TargetType="MenuItem">
             <Border x:Name="Border" Background="Transparent" Padding="8,4">
                 <ContentPresenter ContentSource="Header" RecognizesAccessKey="True" />

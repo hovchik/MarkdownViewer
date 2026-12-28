@@ -19,7 +19,7 @@ public sealed class ApiTests : IAsyncLifetime
     {
         _root = Path.Combine(_temp, "ws");
         // Forward slashes and a trailing separator, as a user may write it in appsettings.json.
-        _app = AppHost.Build([], _root.Replace('\\', '/') + "/", "http://127.0.0.1:0");
+        _app = AppHost.Build([], _root.Replace('\\', '/') + "/", "http://127.0.0.1:0", WebProject());
         await _app.StartAsync();
         _http = new HttpClient { BaseAddress = new Uri(_app.Urls.First()) };
     }
@@ -30,6 +30,10 @@ public sealed class ApiTests : IAsyncLifetime
         await _app.DisposeAsync();
         Directory.Delete(_temp, recursive: true);
     }
+
+    /// <summary>The web project's folder, so tests run with its real appsettings.json and wwwroot.</summary>
+    internal static string WebProject([System.Runtime.CompilerServices.CallerFilePath] string thisFile = "") =>
+        Path.GetFullPath("../../MarkdownViewer", thisFile);
 
     private string Write(string name, byte[] bytes)
     {
@@ -54,17 +58,6 @@ public sealed class ApiTests : IAsyncLifetime
     {
         Assert.Equal(HttpStatusCode.BadRequest, (await _http.GetAsync(FileUrl(path))).StatusCode);
         Assert.Equal(HttpStatusCode.BadRequest, (await Save(path, new { content = "x" })).StatusCode);
-    }
-
-    [Theory]
-    [InlineData("")]
-    [InlineData(".")]
-    [InlineData("/")]
-    public async Task Refuses_to_delete_the_root(string path)
-    {
-        Write("a.md", "x");
-        Assert.Equal(HttpStatusCode.BadRequest, (await _http.DeleteAsync($"/api/entries?path={path}")).StatusCode);
-        Assert.True(File.Exists(Path.Combine(_root, "a.md")));
     }
 
     [Fact]
@@ -141,23 +134,51 @@ public sealed class ApiTests : IAsyncLifetime
     [Fact]
     public async Task Creates_only_markdown_files_and_never_overwrites()
     {
-        Task<HttpResponseMessage> Create(string path, string type) => _http.PostAsJsonAsync("/api/entries", new { path, type });
-        Assert.Equal(HttpStatusCode.BadRequest, (await Create("evil.bat", "other")).StatusCode);
-        Assert.Equal(HttpStatusCode.BadRequest, (await Create("evil.bat", "file")).StatusCode);
-        Assert.Equal(HttpStatusCode.OK, (await Create("new/a.md", "file")).StatusCode);
-        Assert.Equal(HttpStatusCode.Conflict, (await Create("new/a.md", "file")).StatusCode);
+        Task<HttpResponseMessage> Create(string path) => _http.PostAsJsonAsync("/api/entries", new { path });
+        Assert.Equal(HttpStatusCode.BadRequest, (await Create("evil.bat")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await Create("new/a.md")).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await Create("new/a.md")).StatusCode);
     }
 
     [Fact]
     public async Task Other_websites_get_no_access_and_scripts_in_documents_are_blocked()
     {
-        var request = new HttpRequestMessage(HttpMethod.Options, "/api/entries?path=a.md");
+        var request = new HttpRequestMessage(HttpMethod.Options, "/api/file?path=a.md");
         request.Headers.Add("Origin", "https://evil.example");
-        request.Headers.Add("Access-Control-Request-Method", "DELETE");
+        request.Headers.Add("Access-Control-Request-Method", "PUT");
         Assert.False((await _http.SendAsync(request)).Headers.Contains("Access-Control-Allow-Origin"));
 
         var csp = Assert.Single((await _http.GetAsync("/api/tree")).Headers.GetValues("Content-Security-Policy"));
         Assert.Contains("script-src 'self';", csp);
+    }
+
+    [Fact]
+    public async Task Answers_only_to_localhost_names()
+    {
+        var request = new HttpRequestMessage(HttpMethod.Get, "/api/tree");
+        request.Headers.Host = "evil.example";
+        Assert.Equal(HttpStatusCode.BadRequest, (await _http.SendAsync(request)).StatusCode);
+    }
+
+    [Fact]
+    public async Task Refuses_text_the_old_encoding_of_a_file_cannot_store()
+    {
+        byte[] bytes = [0x93, (byte)'h', (byte)'i', 0x94]; // Windows-1252 curly quotes
+        var path = Write("a.md", bytes);
+        Assert.Equal("\u201Chi\u201D", (await Get(FileUrl("a.md"))).GetProperty("rawContent").GetString());
+
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, (await Save("a.md", new { content = "\u201Chi\u201D 😄" })).StatusCode);
+        Assert.Equal(bytes, File.ReadAllBytes(path));
+    }
+
+    [Fact]
+    public async Task Tree_can_start_at_a_subfolder()
+    {
+        Write("a/b/c.md", "x");
+        var child = Assert.Single((await Get("/api/tree?path=a")).GetProperty("children").EnumerateArray());
+        Assert.Equal("a/b", child.GetProperty("path").GetString());
+        Assert.Equal(HttpStatusCode.BadRequest, (await _http.GetAsync("/api/tree?path=..")).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await _http.GetAsync("/api/tree?path=none")).StatusCode);
     }
 
     [Fact]
@@ -175,11 +196,11 @@ public sealed class ApiTests : IAsyncLifetime
     {
         Write("long.md", new string('x', 500) + " needle " + new string('y', 500));
         using var locked = new FileStream(Write("locked.md", "needle"), FileMode.Open, FileAccess.Read, FileShare.None);
-        var hit = Assert.Single((await Get("/api/search?q=%20NEEDLE%20")).EnumerateArray());
+        var hit = Assert.Single((await Get("/api/search?q=%20NEEDLE%20")).GetProperty("hits").EnumerateArray());
         Assert.Contains("needle", hit.GetProperty("snippet").GetString());
 
         for (var i = 0; i < 60; i++) Write($"many/{i}.md", "common\ncommon\ncommon\ncommon");
-        Assert.Equal(50, (await Get("/api/search?q=common")).GetArrayLength());
+        Assert.Equal(50, (await Get("/api/search?q=common")).GetProperty("hits").GetArrayLength());
     }
 
     [Fact]

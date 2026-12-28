@@ -84,14 +84,13 @@ SampleDocs/                   Bundled example workspace
 
 | Method | Route | Purpose |
 |---|---|---|
-| GET | `/api/tree` | File tree for the configured workspace |
+| GET | `/api/tree?path=` | File tree of the workspace or one folder; `children` is null where a large folder was not scanned yet |
 | GET | `/api/file?path=` | Raw markdown + rendered HTML + headings for one file |
 | PUT | `/api/file?path=` | Save edited content; 409 if the file changed since `baseModifiedUtc` |
 | GET | `/api/asset?path=` | Image, video or audio file referenced by a document |
 | POST | `/api/render` | Render arbitrary markdown text (used for live preview) |
-| POST | `/api/entries` | Create a new file or folder |
-| DELETE | `/api/entries?path=` | Delete a file or folder |
-| GET | `/api/search?q=` | Search file names and content |
+| POST | `/api/entries` | Create a new file |
+| GET | `/api/search?q=` | Search file names and content; stops after 10 seconds |
 
 ## A note on the vendored packages
 

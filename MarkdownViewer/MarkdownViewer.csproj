@@ -10,4 +10,9 @@
     <PackageReference Include="Markdig" Version="0.37.0" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- The default workspace; .md files are not published otherwise. -->
+    <Content Include="SampleDocs\**" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
 </Project>
