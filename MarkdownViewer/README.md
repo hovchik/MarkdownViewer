@@ -11,7 +11,7 @@ a split-pane editor with autosave-on-demand.
 
 ## Requirements
 
-- [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)
+- [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)
 
 No Node.js, no build step for the frontend — everything the browser needs (highlight.js, KaTeX,
 Mermaid, CodeMirror, and the IBM Plex Sans / JetBrains Mono fonts) is vendored under
@@ -45,7 +45,11 @@ Edit `appsettings.json`:
 Set `RootPath` to any folder — relative paths resolve against the project's content root,
 absolute paths (`C:/Users/you/Notes` or `/home/you/notes`) work too. Only `.md`, `.markdown`,
 and `.mdx` files are shown and editable; every path from the client is re-validated against this
-root before touching disk, so the app can't read or write outside the configured folder.
+root before touching disk, so the app can't read or write outside the configured folder. Symbolic
+links, junctions, and hidden folders inside the workspace are skipped.
+
+The app has no login, so it only answers requests addressed to `localhost`. To reach it under another
+host name, add that name to `AllowedHosts` in `appsettings.json`.
 
 ## Features
 
@@ -82,7 +86,8 @@ SampleDocs/                   Bundled example workspace
 |---|---|---|
 | GET | `/api/tree` | File tree for the configured workspace |
 | GET | `/api/file?path=` | Raw markdown + rendered HTML + headings for one file |
-| PUT | `/api/file?path=` | Save edited content, returns the re-rendered HTML |
+| PUT | `/api/file?path=` | Save edited content; 409 if the file changed since `baseModifiedUtc` |
+| GET | `/api/asset?path=` | Image, video or audio file referenced by a document |
 | POST | `/api/render` | Render arbitrary markdown text (used for live preview) |
 | POST | `/api/entries` | Create a new file or folder |
 | DELETE | `/api/entries?path=` | Delete a file or folder |
@@ -90,8 +95,6 @@ SampleDocs/                   Bundled example workspace
 
 ## A note on the vendored packages
 
-`Markdig` is included as a small local NuGet feed (`LocalPackages/Markdig.0.37.0.nupkg`) in
-addition to the normal `nuget.org` source in `NuGet.Config`, so the project builds even with no
-network access. If you'd rather pull it from nuget.org as usual, just delete the `LocalPackages`
-folder and the corresponding `<add>` line in `NuGet.Config` — `dotnet restore` will fetch it
-normally.
+`Markdig` is included as a small local NuGet feed (`LocalPackages/Markdig.0.37.0.nupkg`), which is
+the only source in `NuGet.Config`, so the project builds even with no network access. If you'd
+rather pull it from nuget.org as usual, delete the `LocalPackages` folder and `NuGet.Config`.

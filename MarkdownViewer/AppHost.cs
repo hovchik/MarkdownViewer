@@ -1,5 +1,6 @@
 using MarkdownViewer.Models;
 using MarkdownViewer.Services;
+using Microsoft.AspNetCore.StaticFiles;
 
 namespace MarkdownViewer;
 
@@ -43,22 +44,53 @@ public static class AppHost
 
         builder.Services.AddSingleton<MarkdownRenderer>();
         builder.Services.AddSingleton<WorkspaceService>();
-        builder.Services.AddCors(o => o.AddPolicy("default", p => p.AllowAnyOrigin().AllowAnyHeader().AllowAnyMethod()));
+
+        // The default limit of 64 is reached by a file tree 32 folders deep.
+        builder.Services.ConfigureHttpJsonOptions(o => o.SerializerOptions.MaxDepth = 512);
 
         var app = builder.Build();
 
+        // Markdown may contain raw HTML. Only our own script files may run, so opening an untrusted
+        // document can't script the API below (which can overwrite and delete files).
+        app.Use((context, next) =>
+        {
+            context.Response.Headers.ContentSecurityPolicy =
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+                "img-src * data: blob:; media-src * data: blob:; font-src 'self' data:; frame-src https:; " +
+                "connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+            context.Response.Headers.XContentTypeOptions = "nosniff";
+            return next(context);
+        });
+
         app.UseDefaultFiles();
         app.UseStaticFiles();
-        app.UseCors("default");
 
         MapApi(app);
 
         return app;
     }
 
+    /// <summary>Turns the exceptions file access can throw into JSON errors the frontend shows as a toast.</summary>
+    private static async ValueTask<object?> HandleErrors(EndpointFilterInvocationContext context, EndpointFilterDelegate next)
+    {
+        try
+        {
+            return await next(context);
+        }
+        catch (InvalidWorkspacePathException ex) { return Error(400, ex.Message); }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return Error(404, "File or folder not found."); }
+        catch (FileChangedException ex) { return Results.Json(new { error = ex.Message, changedOnDisk = true }, statusCode: 409); }
+        catch (UnauthorizedAccessException) { return Error(403, "Access denied. The file may be read-only."); }
+        catch (IOException ex) { return Error(409, ex.Message); }
+        catch (ArgumentException ex) { return Error(400, ex.Message); } // Markdig: nesting too deep
+    }
+
+    private static IResult Error(int status, string message) => Results.Json(new { error = message }, statusCode: status);
+
     private static void MapApi(WebApplication app)
     {
         var api = app.MapGroup("/api");
+        api.AddEndpointFilter(HandleErrors);
 
         // --- Workspace tree -------------------------------------------------------
         api.MapGet("/tree", (WorkspaceService ws) => Results.Ok(ws.BuildTree()));
@@ -66,44 +98,49 @@ public static class AppHost
         // --- Open a file: raw content + rendered HTML + TOC -----------------------
         api.MapGet("/file", async (string path, WorkspaceService ws, MarkdownRenderer md) =>
         {
-            try
-            {
-                var abs = ws.ResolveSafePath(path);
-                if (!WorkspaceService.IsMarkdownFile(abs))
-                    return Results.BadRequest(new { error = "Only .md/.markdown/.mdx files can be opened." });
+            var abs = ws.ResolveSafePath(path);
+            if (!WorkspaceService.IsMarkdownFile(abs))
+                return Error(400, "Only .md/.markdown/.mdx files can be opened.");
 
-                var raw = await ws.ReadFileAsync(abs);
-                var (html, headings, wordCount) = md.Render(raw);
-                var info = new FileInfo(abs);
+            // Stat before reading: if the file changes in between, the next save reports a conflict.
+            var info = new FileInfo(abs);
+            var modified = info.LastWriteTimeUtc;
+            var raw = await ws.ReadFileAsync(abs);
+            var (html, headings, wordCount) = md.Render(raw);
 
-                return Results.Ok(new FileContent(
-                    Path: ws.ToRelative(abs),
-                    Name: Path.GetFileName(abs),
-                    RawContent: raw,
-                    Html: html,
-                    Headings: headings,
-                    ModifiedUtc: info.LastWriteTimeUtc,
-                    SizeBytes: info.Length,
-                    WordCount: wordCount));
-            }
-            catch (InvalidWorkspacePathException ex) { return Results.BadRequest(new { error = ex.Message }); }
-            catch (FileNotFoundException) { return Results.NotFound(new { error = "File not found." }); }
+            return Results.Ok(new FileContent(
+                Path: ws.ToRelative(abs),
+                Name: Path.GetFileName(abs),
+                RawContent: raw,
+                Html: html,
+                Headings: headings,
+                ModifiedUtc: modified,
+                SizeBytes: info.Length,
+                WordCount: wordCount));
+        });
+
+        // --- Images and other media referenced by a document ------------------------
+        api.MapGet("/asset", (string path, WorkspaceService ws) =>
+        {
+            var abs = ws.ResolveSafePath(path);
+            if (!new FileExtensionContentTypeProvider().TryGetContentType(abs, out var type)
+                || !(type.StartsWith("image/") || type.StartsWith("video/") || type.StartsWith("audio/")))
+                return Error(400, "Only images, video and audio can be loaded.");
+            if (!File.Exists(abs)) return Error(404, "File or folder not found.");
+
+            return Results.File(abs, type, lastModified: File.GetLastWriteTimeUtc(abs), enableRangeProcessing: true);
         });
 
         // --- Save edits to a file ---------------------------------------------------
-        api.MapPut("/file", async (string path, SaveRequest body, WorkspaceService ws, MarkdownRenderer md) =>
+        api.MapPut("/file", async (string path, SaveRequest body, WorkspaceService ws) =>
         {
-            try
-            {
-                var abs = ws.ResolveSafePath(path);
-                if (!WorkspaceService.IsMarkdownFile(abs))
-                    return Results.BadRequest(new { error = "Only .md/.markdown/.mdx files can be saved." });
+            var abs = ws.ResolveSafePath(path);
+            if (!WorkspaceService.IsMarkdownFile(abs))
+                return Error(400, "Only .md/.markdown/.mdx files can be saved.");
+            if (body.Content is null)
+                return Error(400, "Content is required.");
 
-                await ws.WriteFileAsync(abs, body.Content ?? "");
-                var (html, headings, wordCount) = md.Render(body.Content ?? "");
-                return Results.Ok(new RenderResponse(html, headings, wordCount));
-            }
-            catch (InvalidWorkspacePathException ex) { return Results.BadRequest(new { error = ex.Message }); }
+            return Results.Ok(new { modifiedUtc = await ws.WriteFileAsync(abs, body.Content, body.BaseModifiedUtc) });
         });
 
         // --- Render arbitrary markdown (used for live preview while typing) --------
@@ -116,65 +153,30 @@ public static class AppHost
         // --- Create a new file or folder -------------------------------------------
         api.MapPost("/entries", (CreateRequest body, WorkspaceService ws) =>
         {
-            try
-            {
-                var abs = ws.ResolveSafePath(body.Path);
-                if (body.Type == "file" && !WorkspaceService.IsMarkdownFile(abs))
-                    return Results.BadRequest(new { error = "New files must end in .md, .markdown, or .mdx." });
+            if (body.Type is not ("file" or "dir"))
+                return Error(400, "Type must be \"file\" or \"dir\".");
 
-                ws.CreateEntry(abs, body.Type);
-                return Results.Ok(new { path = ws.ToRelative(abs) });
-            }
-            catch (InvalidWorkspacePathException ex) { return Results.BadRequest(new { error = ex.Message }); }
-            catch (IOException ex) { return Results.Conflict(new { error = ex.Message }); }
+            var abs = ws.ResolveSafePath(body.Path);
+            if (body.Type == "file" && !WorkspaceService.IsMarkdownFile(abs))
+                return Error(400, "New files must end in .md, .markdown, or .mdx.");
+
+            ws.CreateEntry(abs, body.Type);
+            return Results.Ok(new { path = ws.ToRelative(abs) });
         });
 
         // --- Delete a file or folder -------------------------------------------------
         api.MapDelete("/entries", (string path, WorkspaceService ws) =>
         {
-            try
-            {
-                var abs = ws.ResolveSafePath(path);
-                if (abs == ws.RootPath.TrimEnd(Path.DirectorySeparatorChar))
-                    return Results.BadRequest(new { error = "Cannot delete the workspace root." });
+            var abs = ws.ResolveSafePath(path);
+            if (abs == ws.RootPath)
+                return Error(400, "Cannot delete the workspace root.");
 
-                ws.Delete(abs);
-                return Results.Ok(new { deleted = path });
-            }
-            catch (InvalidWorkspacePathException ex) { return Results.BadRequest(new { error = ex.Message }); }
-            catch (FileNotFoundException) { return Results.NotFound(new { error = "Not found." }); }
+            ws.Delete(abs);
+            return Results.Ok(new { deleted = path });
         });
 
         // --- Full-text search across the workspace ----------------------------------
-        api.MapGet("/search", (string q, WorkspaceService ws) =>
-        {
-            var hits = new List<SearchHit>();
-            if (string.IsNullOrWhiteSpace(q)) return Results.Ok(hits);
-
-            foreach (var (absPath, relPath) in ws.AllMarkdownFiles())
-            {
-                var name = Path.GetFileName(absPath);
-                var matchedInTitle = name.Contains(q, StringComparison.OrdinalIgnoreCase);
-                var lines = File.ReadAllLines(absPath);
-
-                var lineHit = false;
-                for (var i = 0; i < lines.Length; i++)
-                {
-                    if (lines[i].Contains(q, StringComparison.OrdinalIgnoreCase))
-                    {
-                        var snippet = lines[i].Trim();
-                        if (snippet.Length > 160) snippet = snippet[..160] + "…";
-                        hits.Add(new SearchHit(relPath, name, snippet, i + 1, matchedInTitle));
-                        lineHit = true;
-                        if (hits.Count(h => h.Path == relPath) >= 3) break; // cap snippets per file
-                    }
-                }
-
-                if (matchedInTitle && !lineHit)
-                    hits.Add(new SearchHit(relPath, name, "", 0, true));
-            }
-
-            return Results.Ok(hits.Take(50));
-        });
+        api.MapGet("/search", (string q, WorkspaceService ws, CancellationToken cancel) =>
+            string.IsNullOrWhiteSpace(q) ? [] : ws.Search(q.Trim(), cancel));
     }
 }

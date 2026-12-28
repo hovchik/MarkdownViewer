@@ -1,23 +1,25 @@
 // ============================================================================
 // Markdown Viewer — frontend application (vanilla JS, no build step)
-// Talks to the ASP.NET Core minimal API in Program.cs.
+// Talks to the ASP.NET Core minimal API in AppHost.cs.
 // ============================================================================
 (() => {
   "use strict";
 
   const API = "/api";
 
-  /** @type {{path: string|null, name: string|null, raw: string, dirty: boolean, isEditing: boolean}} */
+  /** @type {{path: string|null, raw: string, modifiedUtc: string|null, dirty: boolean, isEditing: boolean}} */
   const state = {
     path: null,
-    name: null,
     raw: "",
+    modifiedUtc: null, // the version on disk our edits are based on
     dirty: false,
     isEditing: false,
   };
 
+  const desktopHost = window.chrome?.webview;
+
   let cmInstance = null;
-  let openDirs = new Set();
+  const openDirs = new Set();
   let liveRenderTimer = null;
   let treeData = null;
 
@@ -70,20 +72,40 @@
     toastTimer = setTimeout(() => els.toast.classList.remove("is-visible"), 2600);
   }
 
+  function setDirty(dirty) {
+    if (state.dirty === dirty) return;
+    state.dirty = dirty;
+    desktopHost?.postMessage({ type: "dirty", value: dirty }); // lets the window ask before closing
+  }
+
+  const scripts = new Map();
+  function loadScript(src) {
+    if (!scripts.has(src)) {
+      scripts.set(src, new Promise((resolve, reject) => {
+        const el = document.createElement("script");
+        el.src = src;
+        el.async = false; // run in the order requested
+        el.onload = resolve;
+        el.onerror = () => { scripts.delete(src); reject(new Error(`Could not load ${src}`)); };
+        document.head.append(el);
+      }));
+    }
+    return scripts.get(src);
+  }
+  const loadScripts = (...srcs) => Promise.all(srcs.map((src) => loadScript(`vendor/${src}`)));
+
   async function api(path, options) {
     const res = await fetch(`${API}${path}`, {
       headers: { "Content-Type": "application/json" },
       ...options,
     });
     if (!res.ok) {
-      let message = `Request failed (${res.status})`;
-      try {
-        const body = await res.json();
-        if (body?.error) message = body.error;
-      } catch { /* ignore */ }
-      throw new Error(message);
+      const body = await res.json().catch(() => null);
+      const error = new Error(body?.error || `Request failed (${res.status})`);
+      error.changedOnDisk = body?.changedOnDisk;
+      throw error;
     }
-    return res.status === 204 ? null : res.json();
+    return res.json();
   }
 
   function fileIconSvg() {
@@ -117,7 +139,6 @@
 
   function applyTheme(theme) {
     document.documentElement.setAttribute("data-theme", theme);
-    localStorage.setItem("md-viewer-theme", theme);
     const dark = isDarkTheme(theme);
 
     const lightLink = $("#hljs-theme-light");
@@ -125,10 +146,7 @@
     lightLink.disabled = dark;
     darkLink.disabled = !dark;
 
-    if (window.mermaid) {
-      mermaid.initialize({ startOnLoad: false, theme: dark ? "dark" : "default", securityLevel: "loose", fontFamily: "IBM Plex Sans" });
-      document.querySelectorAll(".prose").forEach(runMermaid);
-    }
+    if (window.mermaid) document.querySelectorAll(".prose").forEach(runMermaid);
 
     if (cmInstance) {
       cmInstance.setOption("theme", dark ? "material-darker" : "default");
@@ -157,12 +175,6 @@
     els.themeToggleBtn.setAttribute("aria-expanded", "false");
   }
 
-  function initTheme() {
-    const saved = localStorage.getItem("md-viewer-theme");
-    const preferred = saved || (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
-    applyTheme(THEMES.some((t) => t.id === preferred) ? preferred : "light");
-  }
-
   els.themeToggleBtn.addEventListener("click", (e) => {
     e.stopPropagation();
     els.themeMenu.hidden ? openThemeMenu() : closeThemeMenu();
@@ -170,6 +182,7 @@
   els.themeMenu.addEventListener("click", (e) => {
     const btn = e.target.closest(".theme-menu__item");
     if (!btn) return;
+    document.cookie = `md-viewer-theme=${btn.dataset.themeId}; max-age=31536000; path=/; samesite=strict`;
     applyTheme(btn.dataset.themeId);
     closeThemeMenu();
   });
@@ -184,7 +197,6 @@
   // Open file (desktop shell only)
   // ==========================================================================
 
-  const desktopHost = window.chrome && window.chrome.webview;
   if (desktopHost) {
     els.openFileBtn.hidden = false;
     els.openFileBtn.addEventListener("click", () => {
@@ -194,22 +206,66 @@
       // `type` property lookups fail silently.
       desktopHost.postMessage({ type: "open-file" });
     });
+    // The window has already asked the user; don't let beforeunload ask a second time.
+    window.addEventListener("discard-changes", () => setDirty(false));
   }
 
   // ==========================================================================
   // Rendering helpers (highlight.js / mermaid / KaTeX / heading anchors)
   // ==========================================================================
 
-  function runMermaid(container) {
-    if (!window.mermaid) return;
-    const nodes = container.querySelectorAll("div.mermaid, div.nomnoml");
-    nodes.forEach((el) => {
-      if (!el.dataset.src) el.dataset.src = el.textContent;
-      el.removeAttribute("data-processed");
-      el.innerHTML = el.dataset.src;
-    });
-    if (nodes.length) {
-      try { mermaid.run({ nodes }); } catch (e) { console.warn("mermaid render failed", e); }
+  async function runMermaid(container) {
+    const nodes = [...container.querySelectorAll("div.mermaid")];
+    if (!nodes.length) return;
+    // Keep the source: Mermaid replaces it with the SVG, and a theme change has to render again.
+    nodes.forEach((el) => { el.dataset.src ??= el.textContent; });
+    try {
+      await loadScripts("mermaid/mermaid.min.js");
+      nodes.forEach((el) => {
+        el.removeAttribute("data-processed");
+        el.textContent = el.dataset.src;
+      });
+      mermaid.initialize({
+        startOnLoad: false,
+        theme: isDarkTheme(currentTheme()) ? "dark" : "default",
+        securityLevel: "strict",
+        fontFamily: "IBM Plex Sans",
+      });
+      await mermaid.run({ nodes: nodes.filter((el) => el.isConnected) });
+    } catch (e) {
+      console.warn("mermaid render failed", e);
+    }
+  }
+
+  async function runHighlight(container) {
+    // Only blocks that name a language: guessing tries every grammar, which is slow and often wrong.
+    const blocks = container.querySelectorAll('pre code[class*="language-"]');
+    if (!blocks.length) return;
+    await loadScripts("hljs/hljs.min.js");
+    blocks.forEach((block) => hljs.highlightElement(block));
+  }
+
+  async function runMath(container) {
+    const nodes = container.querySelectorAll(".math");
+    if (!nodes.length) return;
+    await loadScripts("katex/katex.min.js", "katex/auto-render.min.js");
+    nodes.forEach((el) => renderMathInElement(el, {
+      delimiters: [
+        { left: "\\(", right: "\\)", display: false },
+        { left: "\\[", right: "\\]", display: true },
+      ],
+      throwOnError: false,
+    }));
+  }
+
+  /** Resolves a link relative to the open document. Returns null for absolute URLs and "#anchors". */
+  function resolveWorkspaceLink(href) {
+    if (!href || /^([a-z][a-z\d+.-]*:|\/\/|#)/i.test(href)) return null;
+    try {
+      const url = new URL(href, `http://workspace/${state.path.split("/").map(encodeURIComponent).join("/")}`);
+      return { path: decodeURIComponent(url.pathname.slice(1)), anchor: decodeURIComponent(url.hash.slice(1)) };
+    } catch {
+      return null; // malformed %-escape
     }
   }
 
@@ -221,26 +277,56 @@
       a.className = "heading-anchor";
       a.textContent = "#";
       a.setAttribute("aria-hidden", "true");
+      a.tabIndex = -1;
       h.appendChild(a);
     });
   }
 
-  function decorateProse(container) {
-    container.querySelectorAll("pre code").forEach((block) => {
-      try { hljs.highlightElement(block); } catch { /* ignore unrecognized languages */ }
+  /** Shows server-rendered HTML in `container`, then adds images, highlighting, math and diagrams. */
+  function renderProse(container, html) {
+    // Images in a <template> don't load, so relative paths can be fixed before the first request.
+    const template = document.createElement("template");
+    template.innerHTML = html;
+    template.content.querySelectorAll("img[src], video[src], audio[src], source[src]").forEach((el) => {
+      const link = resolveWorkspaceLink(el.getAttribute("src"));
+      if (link) el.setAttribute("src", `${API}/asset?path=${encodeURIComponent(link.path)}`);
     });
+    addHeadingAnchors(template.content);
+    container.replaceChildren(template.content);
+
     runMermaid(container);
-    if (window.renderMathInElement) {
-      renderMathInElement(container, {
-        delimiters: [
-          { left: "\\(", right: "\\)", display: false },
-          { left: "\\[", right: "\\]", display: true },
-        ],
-        throwOnError: false,
-      });
-    }
-    addHeadingAnchors(container);
+    runHighlight(container).catch(console.warn);
+    runMath(container).catch(console.warn);
   }
+
+  function scrollToAnchor(id, behavior = "smooth") {
+    // Look inside the document only: a heading called "Main" or "Toc" shares its id with our own layout.
+    els.main.querySelector(`.prose #${CSS.escape(id)}`)?.scrollIntoView({ behavior, block: "start" });
+  }
+
+  els.main.addEventListener("click", (e) => {
+    const a = e.target.closest("a[href]");
+    if (!a) return;
+    const href = a.getAttribute("href");
+
+    if (href.startsWith("#")) {
+      e.preventDefault();
+      let id = href.slice(1);
+      try { id = decodeURIComponent(id); } catch { /* use it as written */ }
+      scrollToAnchor(id);
+      return;
+    }
+
+    const link = resolveWorkspaceLink(href);
+    if (!link) {
+      a.target = "_blank"; // external: never navigate the app itself away
+      a.rel = "noopener noreferrer";
+      return;
+    }
+    e.preventDefault();
+    if (/\.(md|markdown|mdx)$/i.test(link.path)) openFile(link.path, link.anchor);
+    else showToast("Only markdown files can be opened here.", true);
+  });
 
   // ==========================================================================
   // File tree
@@ -248,8 +334,18 @@
 
   async function loadTree() {
     treeData = await api("/tree");
-    openDirs.add(""); // root always open
     renderTree();
+  }
+
+  /** Expands the folders above the open file, refreshing the tree first if the file is new. */
+  async function revealActiveFile() {
+    const contains = (node) => node.path === state.path || !!node.children?.some(contains);
+    await treeReady;
+    if (!treeData || !contains(treeData)) treeData = await api("/tree");
+    const parts = state.path.split("/");
+    for (let i = 1; i < parts.length; i++) openDirs.add(parts.slice(0, i).join("/"));
+    renderTree();
+    els.treeContainer.querySelector(".is-active")?.scrollIntoView({ block: "nearest" });
   }
 
   function renderTree() {
@@ -278,11 +374,14 @@
     row.className = "tree-row" + (isOpen ? " is-open" : "");
     row.setAttribute("role", "button");
     row.setAttribute("tabindex", "0");
+    row.setAttribute("aria-expanded", isOpen);
     row.innerHTML = `${chevronSvg()}${folderIconSvg()}<span class="name">${escapeHtml(node.name)}</span>`;
     row.addEventListener("click", () => {
       if (openDirs.has(node.path)) openDirs.delete(node.path);
       else openDirs.add(node.path);
-      renderTree();
+      const updated = renderDirNode(node);
+      li.replaceWith(updated);
+      updated.firstChild.focus({ preventScroll: true });
     });
     row.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); row.click(); } });
 
@@ -305,18 +404,15 @@
     return li;
   }
 
-  function markActiveTreeRow() {
-    els.treeContainer.querySelectorAll(".tree-row[data-path]").forEach((row) => {
-      row.classList.toggle("is-active", row.dataset.path === state.path);
-    });
-  }
-
   // ==========================================================================
   // Search
   // ==========================================================================
 
-  const runSearch = debounce(async (query) => {
-    if (!query.trim()) {
+  let searchId = 0;
+  const runSearch = debounce(async (input) => {
+    const id = ++searchId;
+    const query = input.trim();
+    if (!query) {
       els.searchResults.hidden = true;
       els.treeContainer.hidden = false;
       return;
@@ -326,17 +422,19 @@
 
     try {
       const hits = await api(`/search?q=${encodeURIComponent(query)}`);
-      renderSearchResults(hits, query);
+      if (id === searchId) renderSearchResults(hits, query); // a newer search may already be running
     } catch (e) {
+      if (id !== searchId) return;
       els.searchResults.innerHTML = `<div class="empty-state" style="padding:var(--space-4)"><p>${escapeHtml(e.message)}</p></div>`;
     }
   }, 220);
 
   function highlightTerm(text, term) {
-    if (!text) return "";
-    const escaped = escapeHtml(text);
     const safeTerm = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    return escaped.replace(new RegExp(`(${safeTerm})`, "ig"), "<mark>$1</mark>");
+    // Split before escaping, so searching "amp" can't match inside "&amp;". Odd parts are the matches.
+    return text.split(new RegExp(`(${safeTerm})`, "i"))
+      .map((part, i) => (i % 2 ? `<mark>${escapeHtml(part)}</mark>` : escapeHtml(part)))
+      .join("");
   }
 
   function renderSearchResults(hits, query) {
@@ -355,6 +453,8 @@
     for (const [path, fileHits] of byFile) {
       const li = document.createElement("li");
       li.className = "search-hit";
+      li.setAttribute("role", "button");
+      li.tabIndex = 0;
       const snippet = fileHits.find((h) => h.snippet)?.snippet || "";
       li.innerHTML = `
         <div class="search-hit__title">${highlightTerm(fileHits[0].name, query)}</div>
@@ -366,6 +466,7 @@
         els.treeContainer.hidden = false;
         openFile(path);
       });
+      li.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); li.click(); } });
       frag.appendChild(li);
     }
     els.searchResults.innerHTML = "";
@@ -378,25 +479,14 @@
   // Main pane shells
   // ==========================================================================
 
-  function renderEmptyShell() {
-    els.main.innerHTML = `
-      <div class="reader">
-        <div class="empty-state">
-          <svg class="icon" viewBox="0 0 24 24"><path d="M4 4h16v16H4z"/><path d="M8 9h8M8 13h5"/></svg>
-          <h2>No file open</h2>
-          <p>Pick a markdown file from the sidebar, or press <kbd>⌘K</kbd> to search across your workspace.</p>
-        </div>
-      </div>`;
-  }
-
   function renderViewShell() {
     els.main.innerHTML = `
-      <div class="reader" id="reader">
-        <div class="reader__inner"><div class="prose" id="prose"></div></div>
+      <div class="reader">
+        <div class="reader__inner"><div class="prose"></div></div>
       </div>
-      <aside class="toc" id="toc" hidden>
+      <aside class="toc" hidden>
         <div class="toc__label">On this page</div>
-        <ul class="toc__list" id="toc-list"></ul>
+        <ul class="toc__list"></ul>
       </aside>`;
   }
 
@@ -405,11 +495,11 @@
       <div class="editor-pane">
         <div class="editor-pane__source">
           <div class="pane-label">Markdown source</div>
-          <textarea id="cm-host"></textarea>
+          <textarea aria-label="Markdown source"></textarea>
         </div>
         <div class="editor-pane__preview">
           <div class="pane-label">Live preview</div>
-          <div class="reader__inner"><div class="prose" id="prose-edit"></div></div>
+          <div class="reader__inner"><div class="prose"></div></div>
         </div>
       </div>`;
   }
@@ -421,85 +511,73 @@
   let tocObserver = null;
 
   function buildToc(headings) {
-    const toc = $("#toc");
-    const list = $("#toc-list");
-    if (!toc || !list) return;
+    tocObserver?.disconnect();
 
-    const usable = headings.filter((h) => h.level <= 4 && h.id);
-    if (!usable.length) {
-      toc.hidden = true;
-      return;
-    }
-    toc.hidden = false;
-    list.innerHTML = usable
-      .map((h) => `<li><a href="#${h.id}" class="lvl-${h.level}" data-id="${h.id}">${escapeHtml(h.text)}</a></li>`)
+    const usable = headings.filter((h) => h.level <= 4);
+    const toc = els.main.querySelector(":scope > .toc");
+    toc.hidden = !usable.length;
+    if (!usable.length) return;
+
+    toc.querySelector(".toc__list").innerHTML = usable
+      .map((h) => `<li><a href="#${encodeURIComponent(h.id)}" class="lvl-${h.level}">${escapeHtml(h.text)}</a></li>`)
       .join("");
 
-    if (tocObserver) tocObserver.disconnect();
-    const links = list.querySelectorAll("a");
-    const reader = $("#reader");
-    tocObserver = new IntersectionObserver(
-      (entries) => {
-        entries.forEach((entry) => {
-          const link = list.querySelector(`a[data-id="${entry.target.id}"]`);
-          if (!link) return;
-          if (entry.isIntersecting) {
-            links.forEach((l) => l.classList.remove("is-active"));
-            link.classList.add("is-active");
-          }
-        });
-      },
-      { root: reader, rootMargin: "0px 0px -70% 0px", threshold: 0 }
-    );
-    usable.forEach((h) => {
-      const el = document.getElementById(h.id);
-      if (el) tocObserver.observe(el);
+    const links = toc.querySelectorAll("a");
+    const linkFor = new Map();
+    usable.forEach((h, i) => {
+      const el = els.main.querySelector(`.prose #${CSS.escape(h.id)}`);
+      if (el) linkFor.set(el, links[i]);
     });
 
-    list.querySelectorAll("a").forEach((a) => {
-      a.addEventListener("click", (e) => {
-        e.preventDefault();
-        const target = document.getElementById(a.dataset.id);
-        target?.scrollIntoView({ behavior: "smooth", block: "start" });
-      });
-    });
+    tocObserver = new IntersectionObserver(
+      (entries) => {
+        const visible = entries.find((entry) => entry.isIntersecting);
+        if (!visible) return;
+        links.forEach((l) => l.classList.toggle("is-active", l === linkFor.get(visible.target)));
+      },
+      { root: els.main.querySelector(".reader"), rootMargin: "0px 0px -70% 0px", threshold: 0 }
+    );
+    linkFor.forEach((_, el) => tocObserver.observe(el));
   }
 
   // ==========================================================================
   // Opening / viewing a file
   // ==========================================================================
 
-  async function openFile(path) {
-    if (state.dirty && !confirm("You have unsaved changes. Discard them and open a different file?")) {
-      return;
-    }
+  const hashFor = (path) => `#open=${encodeURIComponent(path)}`;
 
-    renderViewShell();
-    $("#prose").innerHTML = `<div class="skeleton"><div class="bar" style="width:60%"></div><div class="bar" style="width:90%"></div><div class="bar" style="width:80%"></div></div>`;
-    closeMobileSidebar();
+  let openId = 0;
 
+  /** Opens a file in view mode. Resolves to false if the user cancelled or it failed; the current document then stays as it was. */
+  async function openFile(path, anchor) {
+    if (state.dirty && !confirm("You have unsaved changes. Discard them?")) return false;
+
+    const id = ++openId;
     try {
       const data = await api(`/file?path=${encodeURIComponent(path)}`);
+      if (id !== openId) return false; // another file was clicked meanwhile
+
+      closeEditor();
       state.path = data.path;
-      state.name = data.name;
       state.raw = data.rawContent;
-      state.dirty = false;
-      state.isEditing = false;
+      state.modifiedUtc = data.modifiedUtc;
 
       renderViewShell();
-      const prose = $("#prose");
-      prose.innerHTML = data.html;
-      decorateProse(prose);
+      renderProse(els.main.querySelector(".prose"), data.html);
       buildToc(data.headings);
+      if (anchor) scrollToAnchor(anchor, "auto");
 
       updateTopbar(data);
-      markActiveTreeRow();
+      document.title = `${data.name} — Markdown Viewer`;
+      // One history entry per file, so Back/Forward and reload work.
+      if (location.hash !== hashFor(state.path)) history.pushState(null, "", hashFor(state.path));
       els.editToggleBtn.disabled = false;
-      els.editToggleBtn.classList.remove("btn--active");
-      els.saveBtn.hidden = true;
+      closeMobileSidebar();
+      revealActiveFile().catch(console.warn);
+      return true;
     } catch (e) {
-      renderEmptyShell();
       showToast(e.message, true);
+      return false;
     }
   }
 
@@ -518,88 +596,123 @@
   // Edit mode
   // ==========================================================================
 
-  function enterEditMode() {
-    if (!state.path) return;
+  async function enterEditMode() {
+    if (!state.path || state.isEditing) return;
+    const id = openId;
+    try {
+      await loadScripts(
+        "codemirror/codemirror.js",
+        "codemirror/mode/xml/xml.js",
+        "codemirror/mode/markdown/markdown.js",
+        "codemirror/addon/edit/continuelist.js",
+        "codemirror/addon/display/placeholder.js"
+      );
+    } catch (e) {
+      showToast(e.message, true);
+      return;
+    }
+    if (id !== openId || state.isEditing) return; // something else happened while loading
+
     state.isEditing = true;
+    tocObserver?.disconnect();
     renderEditShell();
 
-    const host = $("#cm-host");
+    const host = els.main.querySelector("textarea");
     host.value = state.raw;
-    cmInstance = CodeMirror.fromTextArea(host, {
+    const cm = cmInstance = CodeMirror.fromTextArea(host, {
       mode: "markdown",
       theme: isDarkTheme(currentTheme()) ? "material-darker" : "default",
       lineNumbers: true,
       lineWrapping: true,
-      viewportMargin: Infinity,
+      // Rendering every line lets the browser's Ctrl+F search the whole text, but is too slow for big files.
+      viewportMargin: state.raw.length > 200_000 ? 10 : Infinity,
       extraKeys: { Enter: "newlineAndIndentContinueMarkdownList" },
       placeholder: "Start writing…",
     });
+    savedGeneration = cm.changeGeneration(true);
 
-    const previewEl = $("#prose-edit");
+    const previewEl = els.main.querySelector(".prose");
     renderLivePreview(state.raw, previewEl);
 
-    cmInstance.on("change", () => {
-      state.dirty = cmInstance.getValue() !== state.raw;
-      els.saveBtn.disabled = !state.dirty;
+    cm.on("change", () => {
+      updateDirty();
       clearTimeout(liveRenderTimer);
-      liveRenderTimer = setTimeout(() => renderLivePreview(cmInstance.getValue(), previewEl), 350);
+      liveRenderTimer = setTimeout(() => renderLivePreview(cm.getValue(), previewEl), 350);
     });
 
     els.editToggleBtn.classList.add("btn--active");
     els.saveBtn.hidden = false;
     els.saveBtn.disabled = true;
-    cmInstance.focus();
+    cm.focus();
   }
 
+  let savedGeneration = 0;
+  function updateDirty() {
+    setDirty(!cmInstance.isClean(savedGeneration));
+    els.saveBtn.disabled = !state.dirty;
+  }
+
+  let previewId = 0;
   async function renderLivePreview(markdown, container) {
+    const id = ++previewId;
     try {
       const data = await api("/render", { method: "POST", body: JSON.stringify({ content: markdown }) });
-      container.innerHTML = data.html;
-      decorateProse(container);
+      if (id === previewId) renderProse(container, data.html);
     } catch (e) {
-      container.innerHTML = `<p style="color:var(--destructive)">${escapeHtml(e.message)}</p>`;
+      if (id === previewId) container.innerHTML = `<p style="color:var(--destructive)">${escapeHtml(e.message)}</p>`;
     }
   }
 
-  function exitEditMode() {
+  function closeEditor() {
+    clearTimeout(liveRenderTimer);
+    previewId++; // drop a preview that is still on its way
+    cmInstance = null;
     state.isEditing = false;
-    if (cmInstance) {
-      cmInstance.toTextArea();
-      cmInstance = null;
-    }
+    setDirty(false);
     els.editToggleBtn.classList.remove("btn--active");
     els.saveBtn.hidden = true;
-    openFile(state.path);
   }
 
+  let saving = false;
   async function saveCurrentFile() {
-    if (!state.path || !cmInstance) return;
-    const content = cmInstance.getValue();
+    if (!cmInstance || saving) return;
+    saving = true;
+    const cm = cmInstance;
+    // CodeMirror works with "\n"; keep the file's own line endings.
+    const content = cm.getValue(state.raw.includes("\r\n") ? "\r\n" : "\n");
+    const generation = cm.changeGeneration(true);
+    const put = (baseModifiedUtc) => api(`/file?path=${encodeURIComponent(state.path)}`, {
+      method: "PUT",
+      body: JSON.stringify({ content, baseModifiedUtc }),
+    });
+
     try {
-      const data = await api(`/file?path=${encodeURIComponent(state.path)}`, {
-        method: "PUT",
-        body: JSON.stringify({ content }),
-      });
+      let result;
+      try {
+        result = await put(state.modifiedUtc);
+      } catch (e) {
+        if (!e.changedOnDisk || cm !== cmInstance || !confirm(`${e.message}\n\nOverwrite it with your version?`)) throw e;
+        result = await put(null);
+      }
+      if (cm !== cmInstance) return; // switched to another document while saving
       state.raw = content;
-      state.dirty = false;
-      els.saveBtn.disabled = true;
+      state.modifiedUtc = result.modifiedUtc;
+      savedGeneration = generation; // anything typed during the save is still unsaved
+      updateDirty();
       showToast("Saved");
-      buildTocSafely(data.headings);
-      loadTree(); // sizes/timestamps may have changed
     } catch (e) {
       showToast(e.message, true);
+    } finally {
+      saving = false;
     }
   }
 
-  function buildTocSafely(headings) {
-    // TOC only exists in view mode; in edit mode we simply skip it.
-    if (!state.isEditing) buildToc(headings);
+  function toggleEditMode() {
+    if (state.isEditing) openFile(state.path);
+    else enterEditMode();
   }
 
-  els.editToggleBtn.addEventListener("click", () => {
-    if (state.isEditing) exitEditMode();
-    else enterEditMode();
-  });
+  els.editToggleBtn.addEventListener("click", toggleEditMode);
   els.saveBtn.addEventListener("click", saveCurrentFile);
 
   // ==========================================================================
@@ -611,10 +724,8 @@
     if (!path) return;
     try {
       const result = await api("/entries", { method: "POST", body: JSON.stringify({ path, type: "file" }) });
-      await loadTree();
-      openDirs.add(result.path.split("/").slice(0, -1).join("/"));
-      renderTree();
-      openFile(result.path).then(() => enterEditMode());
+      if (await openFile(result.path)) enterEditMode();
+      else loadTree().catch(console.warn); // created, but the user stayed on the current document
     } catch (e) {
       showToast(e.message, true);
     }
@@ -650,7 +761,7 @@
     } else if (mod && e.key.toLowerCase() === "e") {
       if (state.path) {
         e.preventDefault();
-        state.isEditing ? exitEditMode() : enterEditMode();
+        toggleEditMode();
       }
     } else if (mod && e.key.toLowerCase() === "s") {
       if (state.isEditing) {
@@ -671,18 +782,25 @@
   // Boot
   // ==========================================================================
 
-  function openFromHash() {
-    // Used by the Windows desktop shell (and shareable links in general): navigating to
-    // #open=<relative/path.md> opens that file as soon as the tree has loaded.
+  async function openFromHash() {
+    // Used by the Windows desktop shell, Back/Forward and shareable links:
+    // #open=<relative/path.md> opens that file.
     const match = location.hash.match(/^#open=(.+)$/);
-    if (match) openFile(decodeURIComponent(match[1]));
+    if (!match) return;
+    let path;
+    try { path = decodeURIComponent(match[1]); } catch { return; }
+    if (path === state.path) return;
+    // Cancelled or failed: make the address match the document that is still open.
+    if (!(await openFile(path)) && state.path) history.replaceState(null, "", hashFor(state.path));
   }
 
-  initTheme();
-  renderEmptyShell();
-  loadTree()
-    .then(openFromHash)
-    .catch((e) => showToast(`Could not load workspace: ${e.message}`, true));
+  if (/Mac|iPhone|iPad/.test(navigator.platform)) {
+    document.querySelectorAll("kbd").forEach((el) => { el.textContent = "⌘K"; });
+  }
+  applyTheme(currentTheme());
+  // The file opens without waiting for the tree: scanning a huge folder can take a while.
+  const treeReady = loadTree().catch((e) => showToast(`Could not load workspace: ${e.message}`, true));
+  openFromHash();
 
   window.addEventListener("hashchange", openFromHash);
 })();

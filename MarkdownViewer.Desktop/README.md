@@ -7,7 +7,7 @@ random localhost port. There's no separate server to start — running the .exe 
 
 ## Requirements (on the machine that *builds* it)
 
-- **Windows**, with the **.NET desktop development** workload for the .NET 8 SDK (WPF isn't
+- **Windows**, with the **.NET desktop development** workload for the .NET 10 SDK (WPF isn't
   available on Linux/macOS, so this project can only be built and run on Windows — the rest of
   the solution, `MarkdownViewer`, is cross-platform).
 - The [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) — this comes
@@ -29,7 +29,7 @@ project, and press F5.
 ## Opening a file
 
 Right-click any `.md` file in Windows Explorer → **Open with** → **Choose another app** → browse
-to `MarkdownViewer.Desktop.exe` (in `bin\Debug\net8.0-windows\` after building, or wherever you
+to `MarkdownViewer.Desktop.exe` (in `bin\Debug\net10.0-windows\` after building, or wherever you
 publish it) → check "Always use this app to open .md files" if you want it to stick. Windows
 passes the file's path as a command-line argument, which the app uses to:
 
@@ -57,6 +57,6 @@ Launching the .exe directly with no file (e.g. from the Start menu) opens a defa
 dotnet publish MarkdownViewer.Desktop -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true
 ```
 
-This produces a single `.exe` under
-`MarkdownViewer.Desktop\bin\Release\net8.0-windows\win-x64\publish\` that doesn't require the
+This produces an `.exe` plus the `wwwroot` folder it needs next to it under
+`MarkdownViewer.Desktop\bin\Release\net10.0-windows\win-x64\publish\` that don't require the
 .NET runtime to be separately installed (the WebView2 Runtime is still required, as noted above).

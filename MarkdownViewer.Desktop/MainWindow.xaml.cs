@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
@@ -20,15 +21,22 @@ public partial class MainWindow : Window
 
     private readonly string? _filePath;
     private WebApplication? _app;
-    private CoreWebView2Environment? _webViewEnvironment;
-    private bool _webViewReady;
     private string? _currentRootPath;
+
+    /// <summary>Address of the in-process backend. The WebView may not navigate anywhere else.</summary>
+    private Uri? _baseAddress;
+
+    /// <summary>Whether the page has unsaved edits; the page reports every change of this.</summary>
+    private bool _dirty;
+
+    private readonly SemaphoreSlim _openLock = new(1, 1);
 
     public MainWindow(string? filePath)
     {
         InitializeComponent();
         _filePath = filePath;
         Loaded += MainWindow_Loaded;
+        Closing += MainWindow_Closing;
         Closed += MainWindow_Closed;
     }
 
@@ -42,98 +50,69 @@ public partial class MainWindow : Window
     /// Used for the initial launch and whenever the user opens a different file via the
     /// Open dialog, Recent Files, or drag-and-drop.
     /// </summary>
-    private Task OpenAsync(string? filePath)
-    {
-        var (rootPath, openRelativePath) = ResolveWorkspace(filePath);
-        return OpenWorkspaceAsync(rootPath, openRelativePath);
-    }
+    private Task OpenAsync(string? filePath) => OpenWorkspaceAsync(() => ResolveWorkspace(filePath));
 
     /// <summary>Opens a folder directly as the workspace root, with no specific file selected.</summary>
-    private Task OpenFolderAsync(string folderPath) => OpenWorkspaceAsync(folderPath, null);
+    private Task OpenFolderAsync(string folderPath) => OpenWorkspaceAsync(() => (folderPath, null));
 
     /// <summary>
-    /// (Re)starts the in-process backend rooted at <paramref name="rootPath"/> and navigates the
-    /// WebView there, optionally deep-linking straight to <paramref name="openRelativePath"/>.
+    /// Points the WebView at a workspace, (re)starting the in-process backend if the root folder
+    /// changes, and optionally deep-links straight to a file in it.
     /// </summary>
-    private async Task OpenWorkspaceAsync(string rootPath, string? openRelativePath)
+    private async Task OpenWorkspaceAsync(Func<(string RootPath, string? OpenRelativePath)> resolve)
     {
+        // One at a time: two quick drops would otherwise both replace _app and leak a server.
+        await _openLock.WaitAsync();
         try
         {
-            WebView.Visibility = Visibility.Collapsed;
-            LoadingPanel.Visibility = Visibility.Visible;
+            if (!await ConfirmDiscardAsync()) return;
 
-            if (_app is not null)
+            var (rootPath, openRelativePath) = resolve();
+            var sameRoot = string.Equals(rootPath, _currentRootPath, StringComparison.OrdinalIgnoreCase);
+
+            if (!sameRoot)
             {
-                try { await _app.StopAsync(TimeSpan.FromSeconds(2)); }
-                catch { /* best-effort shutdown of the previous instance */ }
+                WebView.Visibility = Visibility.Collapsed;
+                LoadingPanel.Visibility = Visibility.Visible;
+
+                // Bind to an OS-assigned free port on loopback only -- this window is the only client.
+                // Off the UI thread, so it runs alongside the WebView2 startup below.
+                var starting = Task.Run(async () =>
+                {
+                    var app = AppHost.Build(
+                        args: ["--AllowedHosts=127.0.0.1"],
+                        rootPathOverride: rootPath,
+                        urls: "http://127.0.0.1:0",
+                        contentRootPath: AppContext.BaseDirectory);
+                    await app.StartAsync();
+                    return app;
+                });
+
+                if (WebView.CoreWebView2 is null) await InitializeWebViewAsync();
+
+                var previous = _app;
+                _app = await starting;
+                _baseAddress = new Uri(_app.Urls.First());
+                _currentRootPath = rootPath;
+                if (previous is not null) _ = StopAsync(previous);
             }
 
-            // Bind to an OS-assigned free port on loopback only -- this window is the only client.
-            _app = AppHost.Build(
-                args: Array.Empty<string>(),
-                rootPathOverride: rootPath,
-                urls: "http://127.0.0.1:0",
-                contentRootPath: AppContext.BaseDirectory);
-
-            await _app.StartAsync();
-
-            var baseAddress = _app.Urls.First();
-            var url = openRelativePath is null
-                ? baseAddress
-                : $"{baseAddress}/#open={Uri.EscapeDataString(openRelativePath)}";
-
-            if (!_webViewReady)
+            // For a file in the current workspace only the #hash changes, so the page isn't reloaded.
+            if (!sameRoot || openRelativePath is not null)
             {
-                // Keep the WebView2 user data folder somewhere writable regardless of where the
-                // exe is installed (e.g. Program Files, which is read-only for normal users).
-                var userDataFolder = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "MarkdownViewer", "WebView2");
-                Directory.CreateDirectory(userDataFolder);
-
-                _webViewEnvironment = await CoreWebView2Environment.CreateAsync(userDataFolder: userDataFolder);
-                await WebView.EnsureCoreWebView2Async(_webViewEnvironment);
-                WebView.CoreWebView2.WebMessageReceived += WebView_WebMessageReceived;
-
-                // WebView2 hosts its own native child HWND with its own OLE drop-target
-                // registration, so OS file drops over its surface never reach WPF's Window.Drop
-                // at all (setting AllowExternalDrop=false only suppresses WebView2's default
-                // "navigate to file://" behavior -- it doesn't hand the event back to WPF).
-                // Instead, let WebView2 keep handling the drop, but intercept the resulting
-                // file:// navigation and redirect it through the same OpenAsync path used by
-                // File > Open, so a dropped markdown file opens exactly like it, complete with
-                // being added to the left sidebar's workspace tree.
-                WebView.CoreWebView2.NavigationStarting += CoreWebView2_NavigationStarting;
-
-                // For some drop sources/positions WebView2 doesn't navigate the current
-                // document at all -- it instead requests a brand new top-level WebView2 popup
-                // window pointed at the dropped file's file:// URL (this is what produced the
-                // separate mini-browser window with its own toolbar/tabs). Intercept that too,
-                // and reroute it the same way instead of letting a second window appear.
-                WebView.CoreWebView2.NewWindowRequested += CoreWebView2_NewWindowRequested;
-
-                _webViewReady = true;
+                var hash = openRelativePath is null ? "" : $"#open={Uri.EscapeDataString(openRelativePath)}";
+                WebView.CoreWebView2!.Navigate(new Uri(_baseAddress!, hash).AbsoluteUri);
             }
 
-            WebView.Source = new Uri(url);
+            if (openRelativePath is not null && WorkspaceService.IsMarkdownFile(openRelativePath))
+                RecentFilesStore.Add(Path.Combine(rootPath, openRelativePath));
+
             WebView.Visibility = Visibility.Visible;
             LoadingPanel.Visibility = Visibility.Collapsed;
-
-            _currentRootPath = rootPath;
-
-            if (openRelativePath != null)
-            {
-                Title = $"{Path.GetFileName(openRelativePath)} — Markdown Viewer";
-                RecentFilesStore.Add(Path.Combine(rootPath, openRelativePath));
-            }
-            else
-            {
-                Title = $"{Path.GetFileName(rootPath.TrimEnd(Path.DirectorySeparatorChar))} — Markdown Viewer";
-            }
         }
         catch (WebView2RuntimeNotFoundException)
         {
-            ShowStartupError(
+            ShowError(
                 "The WebView2 Runtime isn't installed.\n\n" +
                 "Markdown Viewer needs it to display content. Install it from " +
                 "https://developer.microsoft.com/microsoft-edge/webview2/ (the \"Evergreen Bootstrapper\") " +
@@ -141,8 +120,62 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
-            ShowStartupError($"Markdown Viewer couldn't start:\n\n{ex.Message}");
+            ShowError($"Markdown Viewer couldn't open this:\n\n{ex.Message}");
         }
+        finally
+        {
+            _openLock.Release();
+        }
+    }
+
+    private async Task InitializeWebViewAsync()
+    {
+        // Keep the WebView2 user data folder somewhere writable regardless of where the
+        // exe is installed (e.g. Program Files, which is read-only for normal users).
+        var userDataFolder = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "MarkdownViewer", "WebView2");
+        Directory.CreateDirectory(userDataFolder);
+
+        await WebView.EnsureCoreWebView2Async(await CoreWebView2Environment.CreateAsync(userDataFolder: userDataFolder));
+        WebView.CoreWebView2.WebMessageReceived += WebView_WebMessageReceived;
+        WebView.CoreWebView2.DocumentTitleChanged += (_, _) => Title = WebView.CoreWebView2.DocumentTitle;
+
+        // WebView2 hosts its own native child HWND with its own OLE drop-target registration, so
+        // files dropped on it never reach WPF's Window.Drop. Depending on the drop source it
+        // reacts by navigating to the file:// URL or by requesting a popup window for it; both
+        // are intercepted and rerouted through the same path as File > Open.
+        WebView.CoreWebView2.NavigationStarting += CoreWebView2_NavigationStarting;
+        WebView.CoreWebView2.NewWindowRequested += CoreWebView2_NewWindowRequested;
+    }
+
+    /// <summary>Asks before throwing away unsaved edits. Returns false if the user wants to keep them.</summary>
+    private bool ConfirmDiscard() =>
+        !_dirty || MessageBox.Show(this, "You have unsaved changes. Discard them?", "Markdown Viewer",
+            MessageBoxButton.OKCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel) == MessageBoxResult.OK;
+
+    private async Task<bool> ConfirmDiscardAsync()
+    {
+        if (!ConfirmDiscard()) return false;
+        if (_dirty)
+        {
+            await WebView.CoreWebView2.ExecuteScriptAsync("window.dispatchEvent(new Event('discard-changes'))");
+            _dirty = false;
+        }
+        return true;
+    }
+
+    private void MainWindow_Closing(object? sender, System.ComponentModel.CancelEventArgs e) =>
+        e.Cancel = !ConfirmDiscard();
+
+    private static async Task StopAsync(WebApplication app)
+    {
+        try
+        {
+            await app.StopAsync(TimeSpan.FromSeconds(2));
+            await app.DisposeAsync();
+        }
+        catch { /* best-effort shutdown */ }
     }
 
     private void OpenCommand_Executed(object sender, ExecutedRoutedEventArgs e) => ShowOpenFileDialog();
@@ -150,41 +183,38 @@ public partial class MainWindow : Window
     private void OpenFolderCommand_Executed(object sender, ExecutedRoutedEventArgs e) => ShowOpenFolderDialog();
 
     /// <summary>
-    /// When a file is dropped onto the WebView2 surface, WebView2's own drop handling tries to
-    /// navigate to the dropped file's file:// URL (which would render it as raw text/binary
-    /// instead of through the app). Cancel that navigation for markdown files and open them
-    /// through the normal workspace-switching path instead -- identical to File > Open, so the
-    /// file also gets added to the left sidebar tree.
+    /// Keeps the WebView on our own pages: dropped markdown files open through the normal path,
+    /// web links open in the default browser, everything else is blocked.
     /// </summary>
     private void CoreWebView2_NavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
     {
-        if (!Uri.TryCreate(e.Uri, UriKind.Absolute, out var uri) || !uri.IsFile)
-            return;
-
-        var localPath = uri.LocalPath;
-        if (!File.Exists(localPath) || !WorkspaceService.IsMarkdownFile(localPath))
+        if (!Uri.TryCreate(e.Uri, UriKind.Absolute, out var uri)
+            || uri.GetLeftPart(UriPartial.Authority) == _baseAddress?.GetLeftPart(UriPartial.Authority))
             return;
 
         e.Cancel = true;
-        _ = OpenAsync(localPath);
+        OpenExternal(uri);
     }
 
-    /// <summary>
-    /// Handles the case where WebView2 responds to a dropped file by requesting an entirely new
-    /// top-level popup window (its own mini-browser chrome) navigated to the file's file:// URL,
-    /// rather than navigating the existing document. Suppress that popup and open the file
-    /// through the normal workspace-switching path in this window instead.
-    /// </summary>
     private void CoreWebView2_NewWindowRequested(object? sender, CoreWebView2NewWindowRequestedEventArgs e)
     {
-        if (Uri.TryCreate(e.Uri, UriKind.Absolute, out var uri) && uri.IsFile)
-        {
-            var localPath = uri.LocalPath;
-            if (File.Exists(localPath) && WorkspaceService.IsMarkdownFile(localPath))
-                _ = OpenAsync(localPath);
-        }
-
         e.Handled = true;
+        if (Uri.TryCreate(e.Uri, UriKind.Absolute, out var uri)) OpenExternal(uri);
+    }
+
+    private void OpenExternal(Uri uri)
+    {
+        if (uri.IsFile)
+        {
+            // Deferred: showing a dialog inside a WebView2 event handler can deadlock it.
+            if (File.Exists(uri.LocalPath) && WorkspaceService.IsMarkdownFile(uri.LocalPath))
+                Dispatcher.BeginInvoke(() => OpenAsync(uri.LocalPath));
+        }
+        else if (uri.Scheme is "http" or "https" or "mailto") // other schemes could launch arbitrary programs
+        {
+            try { Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true })?.Dispose(); }
+            catch (System.ComponentModel.Win32Exception) { /* no program registered for it */ }
+        }
     }
 
     private void RecentFileMenuItem_Click(object sender, RoutedEventArgs e)
@@ -233,7 +263,8 @@ public partial class MainWindow : Window
 
         foreach (var path in recent)
         {
-            var item = new MenuItem { Header = path, Tag = path };
+            // A single "_" would be swallowed as the marker for a keyboard access key.
+            var item = new MenuItem { Header = path.Replace("_", "__"), Tag = path };
             item.Click += RecentFileMenuItem_Click;
             menu.Items.Add(item);
         }
@@ -249,11 +280,16 @@ public partial class MainWindow : Window
     {
         try
         {
-            var json = e.WebMessageAsJson;
-            using var doc = JsonDocument.Parse(json);
-            if (doc.RootElement.TryGetProperty("type", out var typeProp) && typeProp.GetString() == "open-file")
+            using var doc = JsonDocument.Parse(e.WebMessageAsJson);
+            switch (doc.RootElement.GetProperty("type").GetString())
             {
-                ShowOpenFileDialog();
+                case "open-file":
+                    // Deferred: showing a dialog inside a WebView2 event handler can deadlock it.
+                    Dispatcher.BeginInvoke(ShowOpenFileDialog);
+                    break;
+                case "dirty":
+                    _dirty = doc.RootElement.GetProperty("value").GetBoolean();
+                    break;
             }
         }
         catch { /* ignore malformed messages */ }
@@ -325,16 +361,19 @@ public partial class MainWindow : Window
         return true;
     }
 
-    private void ShowStartupError(string message)
+    private void ShowError(string message)
     {
-        LoadingPanel.Visibility = Visibility.Visible;
-        if (LoadingPanel.Children.Count > 0 && LoadingPanel.Children[0] is System.Windows.Controls.TextBlock tb)
+        // Once a workspace is open, keep showing it and report the problem in a dialog instead.
+        if (_app is not null)
         {
-            tb.Text = message;
-            tb.TextWrapping = TextWrapping.Wrap;
-            tb.MaxWidth = 480;
-            tb.Foreground = System.Windows.Media.Brushes.IndianRed;
+            WebView.Visibility = Visibility.Visible;
+            LoadingPanel.Visibility = Visibility.Collapsed;
+            MessageBox.Show(this, message, "Markdown Viewer", MessageBoxButton.OK, MessageBoxImage.Error);
+            return;
         }
+
+        LoadingText.Text = message;
+        LoadingText.Foreground = System.Windows.Media.Brushes.IndianRed;
     }
 
     /// <summary>
@@ -349,6 +388,9 @@ public partial class MainWindow : Window
             var folder = Path.GetDirectoryName(fullPath)!;
             return (folder, Path.GetFileName(fullPath));
         }
+
+        if (!string.IsNullOrWhiteSpace(filePath) && Directory.Exists(filePath))
+            return (Path.GetFullPath(filePath), null);
 
         // No file was passed in (e.g. launched from a shortcut/Start menu) -- fall back to a
         // per-user notes folder so the app is still immediately useful.
@@ -372,10 +414,6 @@ public partial class MainWindow : Window
 
     private async void MainWindow_Closed(object? sender, EventArgs e)
     {
-        if (_app is not null)
-        {
-            try { await _app.StopAsync(TimeSpan.FromSeconds(2)); }
-            catch { /* best-effort shutdown */ }
-        }
+        if (_app is not null) await StopAsync(_app);
     }
 }

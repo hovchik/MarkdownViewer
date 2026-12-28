@@ -1,4 +1,6 @@
 using Markdig;
+using Markdig.Extensions.AutoIdentifiers;
+using Markdig.Extensions.Mathematics;
 using Markdig.Renderers.Html;
 using Markdig.Syntax;
 using Markdig.Syntax.Inlines;
@@ -18,12 +20,12 @@ public class MarkdownRenderer
     public MarkdownRenderer()
     {
         _pipeline = new MarkdownPipelineBuilder()
-            .UseAdvancedExtensions()   // tables, footnotes, task lists, definition lists, abbreviations, etc.
-            .UseDiagrams()             // ```mermaid fenced blocks -> <div class="mermaid">
-            .UseMathematics()          // $inline$ and $$block$$ math -> spans/divs for KaTeX
+            // Heading ids as GitHub generates them, so "#section" links work, including non-Latin headings.
+            // Must come before UseAdvancedExtensions: the first registration wins.
+            .UseAutoIdentifiers(AutoIdentifierOptions.GitHub | AutoIdentifierOptions.AutoLink)
+            .UseAdvancedExtensions()   // tables, footnotes, task lists, math, mermaid diagrams, etc.
             .UseEmojiAndSmiley()       // :smile: -> 😄
             .UseYamlFrontMatter()      // parse (and hide) YAML front matter blocks
-            .UseAutoIdentifiers()      // stable heading ids for TOC + deep links
             .Build();
     }
 
@@ -35,9 +37,8 @@ public class MarkdownRenderer
         var headings = new List<Heading>();
         foreach (var node in document.Descendants().OfType<HeadingBlock>())
         {
-            var text = ExtractText(node);
-            var id = node.GetAttributes().Id ?? Slugify(text);
-            headings.Add(new Heading(id, text, node.Level));
+            if (node.GetAttributes().Id is { Length: > 0 } id)
+                headings.Add(new Heading(id, ExtractText(node), node.Level));
         }
 
         var html = document.ToHtml(_pipeline);
@@ -66,19 +67,23 @@ public class MarkdownRenderer
                 case CodeInline code:
                     sb.Append(code.Content);
                     break;
+                case HtmlEntityInline entity:
+                    sb.Append(entity.Transcoded.ToString());
+                    break;
+                case AutolinkInline link:
+                    sb.Append(link.Url);
+                    break;
+                case MathInline math:
+                    sb.Append(math.Content.ToString());
+                    break;
+                case LineBreakInline:
+                    sb.Append(' ');
+                    break;
                 case ContainerInline nested:
                     AppendInlineText(nested, sb);
                     break;
             }
         }
-    }
-
-    private static string Slugify(string text)
-    {
-        var lower = text.ToLowerInvariant();
-        var chars = lower.Select(c => char.IsLetterOrDigit(c) ? c : (c == ' ' ? '-' : '\0'))
-                          .Where(c => c != '\0');
-        return new string(chars.ToArray());
     }
 
     private static int CountWords(string markdown)
