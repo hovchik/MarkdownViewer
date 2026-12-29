@@ -28,6 +28,13 @@
 <link rel="stylesheet" href="css/styles.css" />
 </head>
 <body>
+<!-- First in the page, so its ids win over the same ids in a document -->
+<dialog class="quick-open" id="quick-open" aria-label="Open a file by name" closedby="any">
+  <input type="text" role="combobox" aria-label="File name or path" aria-expanded="false" aria-controls="quick-open-list" aria-autocomplete="list" autocomplete="off" spellcheck="false" placeholder="File name or path…" />
+  <ul role="listbox" id="quick-open-list" aria-label="Files" tabindex="-1"></ul>
+  <p role="status"></p>
+</dialog>
+
 <div class="app">
 
   <!-- ============ Sidebar ============ -->
@@ -87,6 +94,9 @@
     </div>
   </header>
 
+  <!-- ============ Tabs ============ -->
+  <div class="tabs" id="tabs" role="tablist" aria-label="Open documents" hidden></div>
+
   <!-- ============ Main ============ -->
   <main class="main" id="main">
     <div class="reader" id="empty-reader">
@@ -102,6 +112,6 @@
 
 <div class="toast" id="toast" role="status"></div>
 
-<script src="js/app.js"></script>
+<script type="module" src="js/app.js"></script>
 </body>
 </html>

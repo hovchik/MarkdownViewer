@@ -31,7 +31,17 @@ public record SaveRequest(string? Content, DateTime? BaseModifiedUtc = null);
 /// <summary>Request body for creating a new file.</summary>
 public record CreateRequest(string Path);
 
-public record SearchHit(string Path, string Name, string Snippet);
+/// <summary>Request body for renaming or moving a file.</summary>
+public record MoveRequest(string Path, string NewPath);
 
-/// <summary>Incomplete is true when the search ran out of time before reading every file.</summary>
+/// <summary>Unsaved text recovered from an earlier run. Path is relative to the workspace.</summary>
+public record Draft(string Path, string Content, DateTime? BaseModifiedUtc);
+
+/// <summary>Line is 1-based, or 0 when the match is in the file's name or path.</summary>
+public record SearchHit(string Path, string Name, string Snippet, int Line);
+
+/// <summary>
+/// Incomplete is true when the search ran out of time before reading every file, and for a search
+/// by name also when there were more matches than returned.
+/// </summary>
 public record SearchResult(List<SearchHit> Hits, bool Incomplete);
