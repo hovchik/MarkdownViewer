@@ -33,6 +33,7 @@ public class MarkdownRenderer
     {
         markdown ??= "";
         var document = Markdown.Parse(markdown, _pipeline);
+        AddSourceLines(document, markdown);
 
         var headings = new List<Heading>();
         foreach (var node in document.Descendants().OfType<HeadingBlock>())
@@ -45,6 +46,41 @@ public class MarkdownRenderer
         var wordCount = CountWords(markdown);
 
         return (html, headings, wordCount);
+    }
+
+    /// <summary>Marks each block with the 1-based source lines it came from, as data-line and data-end.</summary>
+    private static void AddSourceLines(MarkdownDocument document, string markdown)
+    {
+        var lineStarts = new List<int> { 0 };
+        for (var i = 0; i < markdown.Length; i++)
+        {
+            if (markdown[i] == '\n' || (markdown[i] == '\r' && (i + 1 == markdown.Length || markdown[i + 1] != '\n')))
+                lineStarts.Add(i + 1);
+        }
+
+        int LineAt(int position)
+        {
+            var found = lineStarts.BinarySearch(position);
+            return found >= 0 ? found + 1 : ~found;
+        }
+
+        foreach (var node in document.Descendants())
+        {
+            // A document can set these too ({data-line=99}), and browsers use the first of two.
+            node.TryGetAttributes()?.Properties?.RemoveAll(p =>
+                p.Key.Equals("data-line", StringComparison.OrdinalIgnoreCase) || p.Key.Equals("data-end", StringComparison.OrdinalIgnoreCase));
+            if (node is not Block block) continue;
+
+            // Markdig gives an underlined heading the line of the underline, and an unclosed code
+            // block only the span of its first line.
+            var start = block is HeadingBlock { IsSetext: true } ? LineAt(block.Span.Start) : block.Line + 1;
+            var end = LineAt(block.Span.End);
+            if (block is CodeBlock { Lines: { Count: > 0 } code }) end = Math.Max(end, code.Lines[code.Count - 1].Line + 1);
+
+            var attributes = block.GetAttributes();
+            attributes.AddProperty("data-line", start.ToString());
+            attributes.AddProperty("data-end", Math.Max(start, end).ToString());
+        }
     }
 
     private static string ExtractText(HeadingBlock heading)

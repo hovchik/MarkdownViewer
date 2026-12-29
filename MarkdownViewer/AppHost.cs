@@ -44,6 +44,7 @@ public static class AppHost
 
         builder.Services.AddSingleton<MarkdownRenderer>();
         builder.Services.AddSingleton<WorkspaceService>();
+        builder.Services.AddSingleton<DraftStore>();
 
         // The default limit of 64 is reached by a file tree 32 folders deep.
         builder.Services.ConfigureHttpJsonOptions(o => o.SerializerOptions.MaxDepth = 512);
@@ -82,6 +83,10 @@ public static class AppHost
         catch (FileChangedException ex) { return Results.Json(new { error = ex.Message, changedOnDisk = true }, statusCode: 409); }
         catch (UnauthorizedAccessException) { return Error(403, "Access denied. The file may be read-only."); }
         catch (InvalidDataException ex) { return Error(422, ex.Message); }
+        catch (BadHttpRequestException ex) // an IOException, so it must come before that
+        {
+            return Error(ex.StatusCode, ex.StatusCode == 413 ? "The file is too large. The limit is 30 MB." : ex.Message);
+        }
         catch (IOException ex) { return Error(409, ex.Message); }
         catch (ArgumentException ex) { return Error(400, ex.Message); } // Markdig: nesting too deep
     }
@@ -107,15 +112,29 @@ public static class AppHost
             var modified = File.GetLastWriteTimeUtc(abs);
             var raw = await ws.ReadFileAsync(abs);
             var (html, headings, wordCount) = md.Render(raw);
+            var relative = ws.ToRelativeOnDisk(abs);
 
             return Results.Ok(new FileContent(
-                Path: ws.ToRelative(abs),
-                Name: Path.GetFileName(abs),
+                Path: relative,
+                Name: Path.GetFileName(relative),
                 RawContent: raw,
                 Html: html,
                 Headings: headings,
                 ModifiedUtc: modified,
                 WordCount: wordCount));
+        });
+
+        // --- Has an open file changed on disk? ---------------------------------------
+        api.MapGet("/stat", (string path, WorkspaceService ws) =>
+        {
+            var abs = ws.ResolveSafePath(path);
+            if (!WorkspaceService.IsMarkdownFile(abs))
+                return Error(400, "Only .md/.markdown/.mdx files can be opened.");
+
+            var info = new FileInfo(abs);
+            return info.Exists
+                ? Results.Ok(new { modifiedUtc = info.LastWriteTimeUtc })
+                : Error(404, "File or folder not found.");
         });
 
         // --- Images and other media referenced by a document ------------------------
@@ -160,8 +179,68 @@ public static class AppHost
             return Results.Ok(new { path = ws.ToRelative(abs) });
         });
 
-        // --- Full-text search across the workspace ----------------------------------
-        api.MapGet("/search", (string q, WorkspaceService ws, CancellationToken cancel) =>
-            string.IsNullOrWhiteSpace(q) ? new SearchResult([], false) : ws.Search(q.Trim(), cancel));
+        // --- Rename or move a file ---------------------------------------------------
+        api.MapPost("/entries/move", (MoveRequest body, WorkspaceService ws) =>
+        {
+            var from = ws.ResolveSafePath(body.Path);
+            var to = ws.ResolveSafePath(body.NewPath);
+            if (!WorkspaceService.IsMarkdownFile(from) || !WorkspaceService.IsMarkdownFile(to))
+                return Error(400, "Only .md, .markdown, or .mdx files can be moved, and they must keep such an ending.");
+
+            ws.MoveFile(from, to);
+            return Results.Ok(new { path = ws.ToRelativeOnDisk(to) });
+        });
+
+        // --- Store a pasted or dropped image next to a document -----------------------
+        // Never accept a form here: other websites can post one without the browser asking us first.
+        api.MapPost("/images", async (string path, HttpRequest request, WorkspaceService ws, CancellationToken cancel) =>
+        {
+            var abs = ws.ResolveSafePath(path);
+            if (!WorkspaceService.IsMarkdownFile(abs))
+                return Error(400, "Images can only be added to .md/.markdown/.mdx files.");
+
+            var extension = request.ContentType switch
+            {
+                "image/png" => ".png",
+                "image/jpeg" => ".jpg",
+                "image/gif" => ".gif",
+                "image/webp" => ".webp",
+                _ => null,
+            };
+            if (extension is null) return Error(400, "Only PNG, JPEG, GIF and WebP images can be added.");
+
+            return Results.Ok(new { name = await ws.SaveImageAsync(abs, extension, request.Body, cancel) });
+        });
+
+        // --- Recovery copies of unsaved text -------------------------------------------
+        api.MapGet("/drafts", (DraftStore drafts) => Results.Ok(drafts.List()));
+
+        api.MapPut("/draft", async (string path, SaveRequest body, WorkspaceService ws, DraftStore drafts) =>
+        {
+            var abs = ws.ResolveSafePath(path);
+            if (!WorkspaceService.IsMarkdownFile(abs))
+                return Error(400, "Only .md/.markdown/.mdx files can be saved.");
+            if (body.Content is null)
+                return Error(400, "Content is required.");
+
+            await drafts.WriteAsync(abs, body.Content, body.BaseModifiedUtc);
+            return Results.Ok(new { });
+        });
+
+        api.MapDelete("/draft", (string path, WorkspaceService ws, DraftStore drafts) =>
+        {
+            var abs = ws.ResolveSafePath(path);
+            if (!WorkspaceService.IsMarkdownFile(abs))
+                return Error(400, "Only .md/.markdown/.mdx files have recovery copies.");
+
+            drafts.Delete(abs);
+            return Results.Ok(new { });
+        });
+
+        // --- Search across the workspace: file contents, or only names and paths --------
+        api.MapGet("/search", (string q, bool? names, WorkspaceService ws, CancellationToken cancel) =>
+            string.IsNullOrWhiteSpace(q) ? new SearchResult([], false)
+            : names == true ? ws.SearchNames(q.Trim(), cancel)
+            : ws.Search(q.Trim(), cancel));
     }
 }

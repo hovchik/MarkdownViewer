@@ -1,144 +1,9 @@
-using System.Diagnostics;
-using System.Net.Http.Json;
-using System.Net.WebSockets;
-using System.Text.Json;
-using Microsoft.AspNetCore.Builder;
 using Xunit;
 
 namespace MarkdownViewer.Tests;
 
-/// <summary>Skips a test on machines without Microsoft Edge, which drives the browser tests.</summary>
-public sealed class EdgeFactAttribute : FactAttribute
+public sealed class BrowserTests : BrowserHarness
 {
-    public static readonly string Edge = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Microsoft", "Edge", "Application", "msedge.exe");
-
-    public EdgeFactAttribute()
-    {
-        if (!File.Exists(Edge)) Skip = "Microsoft Edge is not installed.";
-    }
-}
-
-/// <summary>Runs the real page in headless Edge, controlled through its DevTools protocol.</summary>
-public sealed class BrowserTests : IAsyncLifetime
-{
-    // Stands in for the desktop window (which reads "dirty") and for the user answering confirm().
-    private const string Setup = """
-        window.chrome ??= {};
-        window.chrome.webview = { postMessage: (m) => { if (m.type === "dirty") window.hostDirty = m.value; } };
-        window.confirm = () => { window.asked = (window.asked ?? 0) + 1; return window.answer; };
-        """;
-
-    private readonly string _temp = Directory.CreateTempSubdirectory("mdviewer-ui-").FullName;
-    private readonly CancellationTokenSource _timeout = new(TimeSpan.FromSeconds(60));
-    private readonly ClientWebSocket _socket = new();
-    private WebApplication _app = null!;
-    private Process? _edge;
-    private int _lastId;
-
-    private string Root => Path.Combine(_temp, "ws");
-
-    public async Task InitializeAsync()
-    {
-        Directory.CreateDirectory(Path.Combine(Root, "sub"));
-        File.WriteAllText(Path.Combine(Root, "a.md"), "# One\r\n\r\ntext\r\n");
-        File.WriteAllText(Path.Combine(Root, "sub", "b.md"), "# Bee\n");
-        File.WriteAllText(Path.Combine(Root, "hostile.md"),
-            "# Hostile\n\n<meta http-equiv=\"refresh\" content=\"0;url=/gone\">\n\n<style>.sidebar{display:none}</style>\n\n" +
-            "<div id=\"cover\" style=\"position:fixed;inset:0;z-index:999\"></div>\n");
-
-        _app = AppHost.Build([], Root, "http://127.0.0.1:0", ApiTests.WebProject());
-        await _app.StartAsync();
-
-        var profile = Path.Combine(_temp, "edge");
-        _edge = Process.Start(EdgeFactAttribute.Edge,
-            ["--headless=new", "--remote-debugging-port=0", "--no-first-run", "--disable-gpu", $"--user-data-dir={profile}", "about:blank"]);
-
-        var portFile = Path.Combine(profile, "DevToolsActivePort");
-        string[] lines = [];
-        while (lines.Length < 2)
-        {
-            await Task.Delay(100, _timeout.Token);
-            try { lines = File.ReadAllLines(portFile); } catch (IOException) { /* not written yet */ }
-        }
-
-        using var http = new HttpClient();
-        var pages = await http.GetFromJsonAsync<JsonElement>($"http://127.0.0.1:{lines[0]}/json");
-        var page = pages.EnumerateArray().First(p => p.GetProperty("type").GetString() == "page");
-        await _socket.ConnectAsync(new Uri(page.GetProperty("webSocketDebuggerUrl").GetString()!), _timeout.Token);
-
-        await Send("Page.enable", new { });
-        await Send("Page.addScriptToEvaluateOnNewDocument", new { source = Setup });
-    }
-
-    public async Task DisposeAsync()
-    {
-        _socket.Dispose();
-        if (_edge is not null)
-        {
-            _edge.Kill(entireProcessTree: true);
-            await _edge.WaitForExitAsync();
-            _edge.Dispose();
-        }
-        await _app.DisposeAsync();
-        for (var attempt = 0; ; attempt++)
-        {
-            try { Directory.Delete(_temp, recursive: true); return; }
-            catch (Exception e) when (attempt < 20 && e is IOException or UnauthorizedAccessException) { await Task.Delay(100); }
-        }
-    }
-
-    private async Task<JsonElement> Send(string method, object @params)
-    {
-        var id = ++_lastId;
-        await _socket.SendAsync(JsonSerializer.SerializeToUtf8Bytes(new { id, method, @params }), WebSocketMessageType.Text, true, _timeout.Token);
-        while (true)
-        {
-            using var message = new MemoryStream();
-            var buffer = new byte[16384];
-            WebSocketReceiveResult part;
-            do
-            {
-                part = await _socket.ReceiveAsync(buffer, _timeout.Token);
-                message.Write(buffer, 0, part.Count);
-            } while (!part.EndOfMessage);
-
-            var json = JsonSerializer.Deserialize<JsonElement>(message.ToArray());
-            if (json.TryGetProperty("id", out var replyTo) && replyTo.GetInt32() == id) return json.GetProperty("result");
-        }
-    }
-
-    private async Task<string> Js(string expression)
-    {
-        var reply = await Send("Runtime.evaluate", new { expression = $"String({expression})", awaitPromise = true });
-        Assert.False(reply.TryGetProperty("exceptionDetails", out var error), error.ToString());
-        return reply.GetProperty("result").GetProperty("value").GetString()!;
-    }
-
-    private async Task Until(string condition)
-    {
-        var limit = Stopwatch.StartNew();
-        while (await Js(condition) != "true")
-        {
-            Assert.True(limit.Elapsed < TimeSpan.FromSeconds(10), $"Timed out waiting for: {condition}");
-            await Task.Delay(50);
-        }
-    }
-
-    private async Task Open(string path)
-    {
-        await Send("Page.navigate", new { url = $"{_app.Urls.First()}/#open={Uri.EscapeDataString(path)}" });
-        await Until($"document.title.startsWith('{Path.GetFileName(path)}')");
-    }
-
-    private async Task EditAndType()
-    {
-        await Js("document.querySelector('#edit-toggle-btn').click()");
-        await Until("!!document.querySelector('.CodeMirror')");
-        await Js("document.querySelector('.CodeMirror').CodeMirror.replaceRange('X', { line: 0, ch: 5 })");
-        Assert.Equal("true", await Js("window.hostDirty"));
-    }
-
     [EdgeFact]
     public async Task Edits_survive_cancel_and_save_keeps_line_endings()
     {
@@ -166,11 +31,14 @@ public sealed class BrowserTests : IAsyncLifetime
         await Until("!document.querySelector('.CodeMirror')");
         Assert.Equal("false", await Js("window.hostDirty"));
 
-        // Opening something that fails keeps the editor, so its edits must count as unsaved again.
+        // Nothing brings the discarded edits back, not even opening something that fails.
         await EditAndType();
         await Js("window.dispatchEvent(new Event('discard-changes')), location.hash = '#open=missing.md'");
         await Until("document.querySelector('#toast').textContent.includes('not found')");
-        Assert.Equal("true", await Js("window.hostDirty"));
+        await Until("document.querySelector('.prose h1')?.textContent.startsWith('One#')");
+        Assert.Equal("false", await Js("window.hostDirty"));
+        Assert.Equal("0", await Js("document.querySelectorAll('.CodeMirror').length"));
+        Assert.Equal("#open=a.md", await Js("location.hash"));
     }
 
     [EdgeFact]
@@ -199,5 +67,402 @@ public sealed class BrowserTests : IAsyncLifetime
         await Until("document.querySelectorAll('.tree-row').length === 1");
         await Js("document.querySelector('.tree-row').click()");
         await Until("document.querySelectorAll('.tree-row').length === 2");
+    }
+
+    // The panel, editor and tab of the document on screen, and the names of all tabs with "*" for unsaved.
+    private const string Panel = "document.querySelector('.doc:not([hidden])')";
+    private const string Editor = Panel + ".querySelector('.CodeMirror').CodeMirror";
+    private const string Tabs = """
+        [...document.querySelectorAll('.tab')].map((t) => t.querySelector('.tab__name').textContent
+          + (t.querySelector('.tab__unsaved').hidden ? '' : '*') + (t.classList.contains('is-active') ? '!' : '')).join(' ')
+        """;
+
+    private Task Press(string key, int code, int modifiers = 0) =>
+        Send("Input.dispatchKeyEvent", new { type = "rawKeyDown", key, code = key, windowsVirtualKeyCode = code, modifiers });
+
+    private async Task ClickTab(string name) =>
+        await Js($"[...document.querySelectorAll('[role=tab]')].find((t) => t.textContent.includes('{name}')).click()");
+
+    private void WriteLong(string name, string heading) => File.WriteAllText(Path.Combine(Root, name),
+        string.Concat(Enumerable.Range(1, 12).Select(i => $"## {heading} {i}\n\n{string.Concat(Enumerable.Repeat("text\n\n", 20))}")));
+
+    [EdgeFact]
+    public async Task Switching_tabs_keeps_edits_undo_mode_and_scroll()
+    {
+        WriteLong("long.md", "Part");
+        WriteLong("view.md", "Part");
+        await Open("long.md");
+        await EditAndType();
+        await Js($"{Editor}.scrollTo(null, 700)");
+        await Until($"{Panel}.querySelectorAll('.prose h2').length === 12");
+        await Js($"{Panel}.querySelector('.editor-pane__preview').scrollTop = 300");
+        // A font that arrives late changes the line heights, and the browser then moves the scroll position itself.
+        await Js("document.fonts.ready.then(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))))");
+        var editorTop = await Js($"{Editor}.getScrollInfo().top");
+        Assert.NotEqual("0", editorTop);
+
+        await Open("view.md");
+        await Js($"{Panel}.querySelector('.reader').scrollTo({{ top: 900, behavior: 'instant' }})");
+        Assert.Equal("long.md* view.md!", await Js(Tabs));
+        Assert.Equal("false", await Js("!!document.querySelector('.doc:not([hidden]) .CodeMirror') || document.querySelector('#save-btn').hidden === false"));
+
+        await ClickTab("long.md");
+        Assert.Equal("long.md*! view.md", await Js(Tabs));
+        Assert.Equal(editorTop, await Js($"{Editor}.getScrollInfo().top"));
+        Assert.Equal("300", await Js($"{Panel}.querySelector('.editor-pane__preview').scrollTop"));
+        Assert.Equal("false", await Js("document.querySelector('#save-btn').disabled"));
+        await Js($"{Editor}.undo()");
+        Assert.Equal("## Part 1", await Js($"{Editor}.getLine(0)"));
+        Assert.Equal("false", await Js("window.hostDirty"));
+
+        await Open("view.md"); // already open: activates its tab
+        Assert.Equal("long.md view.md!", await Js(Tabs));
+        Assert.Equal("900", await Js($"{Panel}.querySelector('.reader').scrollTop"));
+        Assert.Equal("undefined", await Js("window.asked"));
+    }
+
+    [EdgeFact]
+    public async Task A_save_that_finishes_after_a_switch_marks_its_own_tab()
+    {
+        await Open("a.md");
+        await EditAndType();
+        await Js("window.hold = (url, options) => options?.method === 'PUT', document.querySelector('#save-btn').click()");
+        await Until("window.held.length === 1");
+        await Js($"{Editor}.replaceRange('Y', {{ line: 0, ch: 6 }})"); // typed during the save
+
+        await Open("sub/b.md");
+        await EditAndType();
+        Assert.Equal("a.md* b.md*!", await Js(Tabs));
+
+        // Closing waits for the save. Then only the text typed during it is unsaved.
+        await Js("window.answer = false, document.querySelector('.tab__close').click()");
+        Assert.Equal("undefined", await Js("window.asked"));
+        await Js("window.release()");
+        await Until("window.asked === 1");
+        Assert.Equal("a.md* b.md*!", await Js(Tabs));
+        Assert.Equal("# OneX\r\n\r\ntext\r\n", File.ReadAllText(Path.Combine(Root, "a.md")));
+        Assert.Equal("# Bee\n", File.ReadAllText(Path.Combine(Root, "sub", "b.md")));
+
+        await ClickTab("a.md");
+        await Js($"window.hold = null, {Editor}.undo()"); // back to what was saved
+        Assert.Equal("a.md! b.md*", await Js(Tabs));
+        Assert.Equal("true", await Js("window.hostDirty"));
+
+        await Js($"{Editor}.redo(), document.querySelector('#save-btn').click()");
+        await Until($"({Tabs}) === 'a.md! b.md*'");
+        Assert.Equal("1", await Js("window.asked")); // no false conflict
+        Assert.Equal("# OneXY\r\n\r\ntext\r\n", File.ReadAllText(Path.Combine(Root, "a.md")));
+    }
+
+    [EdgeFact]
+    public async Task A_conflict_found_after_a_switch_names_its_file()
+    {
+        await Open("a.md");
+        await EditAndType();
+        File.WriteAllText(Path.Combine(Root, "a.md"), "outside");
+        File.SetLastWriteTimeUtc(Path.Combine(Root, "a.md"), DateTime.UtcNow.AddMinutes(1));
+        await Js("window.answer = false, window.hold = (url, options) => options?.method === 'PUT', document.querySelector('#save-btn').click()");
+        await Until("window.held.length === 1");
+        await Open("sub/b.md");
+        await Js("window.release()");
+        await Until("window.asked === 1");
+        Assert.StartsWith("a.md:", await Js("window.question"));
+        Assert.Equal("a.md* b.md!", await Js(Tabs));
+        Assert.Equal("outside", File.ReadAllText(Path.Combine(Root, "a.md")));
+    }
+
+    [EdgeFact]
+    public async Task Closing_asks_only_about_that_tab()
+    {
+        await Open("a.md");
+        await EditAndType();
+        await Open("sub/b.md");
+        await Js("document.querySelectorAll('.tab__close')[1].click()"); // clean: closes at once
+        await Until($"({Tabs}) === 'a.md*!'");
+        Assert.Equal("undefined", await Js("window.asked"));
+        Assert.Equal("#open=a.md", await Js("location.hash"));
+
+        await Js("window.answer = false, document.querySelector('.tab__close').click()");
+        await Until("window.asked === 1");
+        Assert.Contains("a.md", await Js("window.question"));
+        Assert.Equal("a.md*!", await Js(Tabs));
+
+        await Js("window.answer = true, document.querySelector('.tab__close').click()");
+        await Until("document.querySelector('#tabs').hidden");
+        Assert.Equal("false", await Js("window.hostDirty"));
+        Assert.Equal("false", await Js("document.querySelector('#empty-reader').hidden"));
+        Assert.Equal("", await Js("location.hash"));
+        Assert.Equal("Markdown Viewer", await Js("document.title"));
+        Assert.Equal("true", await Js("document.querySelector('#edit-toggle-btn').disabled"));
+        Assert.Equal("# One\r\n\r\ntext\r\n", File.ReadAllText(Path.Combine(Root, "a.md")));
+    }
+
+    [EdgeFact]
+    public async Task Back_forward_and_links_activate_the_right_tab()
+    {
+        await Open("a.md");
+        await EditAndType();
+        await Open("sub/b.md");
+        await Js("history.back()");
+        await Until($"({Tabs}) === 'a.md*! b.md'");
+        Assert.Equal("# OneX", await Js($"{Editor}.getLine(0)"));
+        await Js("history.forward()");
+        await Until($"({Tabs}) === 'a.md* b.md!'");
+        Assert.Equal("#open=sub%2Fb.md", await Js("location.hash"));
+        Assert.Equal("undefined", await Js("window.asked"));
+
+        // A link to a missing file leaves the open document and its address alone.
+        await Js("location.hash = '#open=missing.md'");
+        await Until("location.hash === '#open=sub%2Fb.md'");
+        Assert.Equal("a.md* b.md!", await Js(Tabs));
+
+        // Back to a document whose tab was closed opens it again.
+        await Js("document.querySelectorAll('.tab__close')[1].click()");
+        await Until($"({Tabs}) === 'a.md*!'");
+        await Js("location.hash = '#open=sub%2Fb.md'");
+        await Until($"({Tabs}) === 'a.md* b.md!'");
+    }
+
+    [EdgeFact]
+    public async Task The_last_file_clicked_wins_and_a_file_never_gets_two_tabs()
+    {
+        await Open("a.md");
+        await Js("window.hold = (url) => url.includes('/file?')");
+        await Js("location.hash = '#open=hostile.md'");
+        await Until("window.held.length === 1");
+        await Js("location.hash = '#open=sub%2Fb.md'");
+        await Until("window.held.length === 2");
+        await Js("window.held.reverse(), window.release()");
+        await Until($"({Tabs}) === 'a.md b.md!'");
+
+        await Js("location.hash = '#open=hostile.md'");
+        await Until("window.held.length === 1");
+        await ClickTab("a.md");
+        await Js("window.release()");
+        await Until("location.hash === '#open=a.md'");
+        Assert.Equal("a.md! b.md", await Js(Tabs));
+    }
+
+    [EdgeFact]
+    public async Task Tabs_work_by_keyboard_and_for_screen_readers()
+    {
+        await Open("a.md");
+        await EditAndType();
+        await Open("sub/b.md");
+        await Open("hostile.md");
+        Assert.Equal("-1 -1 0", await Js("[...document.querySelectorAll('[role=tab]')].map((t) => t.tabIndex).join(' ')"));
+
+        await Js("document.querySelectorAll('[role=tab]')[2].focus()");
+        await Press("ArrowRight", 39); // wraps around
+        await Until("document.activeElement.textContent.includes('a.md')");
+        Assert.Equal("a.md*! b.md hostile.md", await Js(Tabs));
+        Assert.Contains("(unsaved)", await Js("document.activeElement.innerText"));
+        Assert.Equal("true", await Js("document.activeElement.getAttribute('aria-selected')"));
+        Assert.Equal(await Js($"{Panel}.id"), await Js("document.activeElement.getAttribute('aria-controls')"));
+
+        await Press("End", 35);
+        await Until($"({Tabs}) === 'a.md* b.md hostile.md!'");
+        await Press("ArrowLeft", 37);
+        await Until($"({Tabs}) === 'a.md* b.md! hostile.md'");
+        await Press("Delete", 46);
+        await Until($"({Tabs}) === 'a.md* hostile.md!'");
+        Assert.Contains("hostile.md", await Js("document.activeElement.textContent"));
+        await Press("Home", 36);
+        await Until($"({Tabs}) === 'a.md*! hostile.md'");
+
+        await Js($"{Editor}.focus()");
+        await Press("Tab", 9, modifiers: 2); // Ctrl+Tab
+        await Until($"({Tabs}) === 'a.md* hostile.md!'");
+        await Press("Tab", 9, modifiers: 10); // Ctrl+Shift+Tab
+        await Until($"({Tabs}) === 'a.md*! hostile.md'");
+        await Press("w", 87, modifiers: 3); // Ctrl+Alt is AltGr, which types a character on some keyboards
+        await ClickTab("hostile.md");
+        await Press("w", 87, modifiers: 3);
+        Assert.Equal("a.md* hostile.md!", await Js(Tabs));
+        await ClickTab("a.md");
+        Assert.Equal("undefined", await Js("window.asked"));
+        await Press("w", 87, modifiers: 2);
+        await Until("window.asked === 1");
+    }
+
+    [EdgeFact]
+    public async Task Table_of_contents_still_follows_after_switching_back()
+    {
+        WriteLong("one.md", "Part"); // both have the same heading ids
+        WriteLong("two.md", "Part");
+        const string current = Panel + ".querySelector('.toc a.is-active')?.textContent";
+        await Open("one.md");
+        await Open("two.md");
+        await ClickTab("one.md");
+        await Js($"{Panel}.querySelectorAll('.prose h2')[6].scrollIntoView({{ behavior: 'instant' }})");
+        await Until($"{current} === 'Part 7'");
+        await Js($"{Panel}.querySelectorAll('.toc a')[2].click()");
+        await Until($"{current} === 'Part 3'");
+        await ClickTab("two.md");
+        Assert.Equal("0", await Js($"{Panel}.querySelector('.reader').scrollTop"));
+    }
+
+    [EdgeFact]
+    public async Task Discarding_reaches_every_unsaved_tab()
+    {
+        await Open("a.md");
+        await EditAndType();
+        await Open("hostile.md");
+        await Js("document.querySelector('#edit-toggle-btn').click()"); // clean: stays in edit mode
+        await Until($"!!{Panel}.querySelector('.CodeMirror')");
+        await Open("sub/b.md");
+        await EditAndType();
+        File.WriteAllText(Path.Combine(Root, "a.md"), "# Changed\n");
+
+        // The answer to the window waits for the drafts to be removed, but not for the reload, whose answer is held back.
+        await Js("window.hold = (url) => url.includes('/file?'), window.dispatchEvent(new Event('discard-changes'))");
+        await Until("window.hostMessages.join() === 'dirty,dirty,discarded'");
+        Assert.Equal("false", await Js("window.hostDirty"));
+        Assert.Equal("a.md hostile.md b.md!", await Js(Tabs));
+        Assert.Equal("1", await Js("document.querySelectorAll('.CodeMirror').length"));
+        Assert.Equal("false", await Js("document.querySelector('#main').textContent.includes('BeeX') || document.querySelector('#main').textContent.includes('OneX')"));
+        await Until("window.held.length === 1");
+        await Js("window.hold = null, window.release()");
+        await Until($"{Panel}.querySelector('h1')?.textContent === 'Bee#'");
+
+        await ClickTab("a.md");
+        await Until($"{Panel}.querySelector('h1')?.textContent === 'Changed#'");
+        Assert.Equal("undefined", await Js("window.asked"));
+    }
+
+    [EdgeFact]
+    public async Task A_discarded_tab_whose_file_is_gone_closes()
+    {
+        await Open("a.md");
+        await EditAndType();
+        await Open("sub/b.md");
+        await Js("window.dispatchEvent(new Event('discard-changes'))");
+        File.Delete(Path.Combine(Root, "a.md"));
+        await ClickTab("a.md");
+        await Until($"({Tabs}) === 'b.md!'");
+        Assert.Contains("not found", await Js("document.querySelector('#toast').textContent"));
+        Assert.Equal("#open=sub%2Fb.md", await Js("location.hash"));
+    }
+
+    [EdgeFact]
+    public async Task Text_typed_while_leaving_edit_mode_is_kept()
+    {
+        await Open("a.md");
+        await Js("document.querySelector('#edit-toggle-btn').click()");
+        await Until("!!document.querySelector('.CodeMirror')");
+        await Js("window.hold = (url) => url.includes('/file?'), document.querySelector('#edit-toggle-btn').click()");
+        await Until("window.held.length === 1");
+        await Js($"{Editor}.replaceRange('X', {{ line: 0, ch: 5 }})");
+        await Js("window.hold = null, document.querySelector('#save-btn').click(), window.release()"); // the save waits until leaving has ended
+        await Until($"({Tabs}) === 'a.md!'");
+        Assert.Equal("# OneX", await Js($"{Editor}.getLine(0)"));
+        Assert.Equal("# OneX\r\n\r\ntext\r\n", File.ReadAllText(Path.Combine(Root, "a.md")));
+    }
+
+    [EdgeFact]
+    public async Task Diagrams_rendered_in_a_hidden_tab_are_drawn_when_it_is_shown()
+    {
+        File.WriteAllText(Path.Combine(Root, "diagram.md"), "# D\n\n```mermaid\ngraph TD\n  A[Start here] --> B[End]\n```\n");
+        const string diagram = Panel + ".querySelector('.mermaid svg')";
+        await Open("diagram.md");
+        await Until($"!!{diagram}");
+        var width = await Js($"Math.round({diagram}.getBoundingClientRect().width)");
+        await Js("window.hold = (url) => url.includes('/render'), document.querySelector('#edit-toggle-btn').click()");
+        await Until("window.held.length === 1");
+
+        await Open("a.md");
+        await Js("window.release(), document.querySelector('[data-theme-id=dark]').click()");
+        await Until("!!document.querySelector('.doc[hidden] .mermaid')");
+        await Js("new Promise((done) => setTimeout(done, 300))"); // give a wrong drawing the chance to happen
+        Assert.Equal("false", await Js("!!document.querySelector('.doc[hidden] .mermaid svg')"));
+
+        await ClickTab("diagram.md");
+        await Until($"!!{diagram}");
+        await Js("document.querySelector('#edit-toggle-btn').click()");
+        await Until($"!!{Panel}.querySelector('.reader .mermaid svg')");
+        Assert.Equal(width, await Js($"Math.round({diagram}.getBoundingClientRect().width)"));
+    }
+
+    // Shows the tab again after a theme change, so its diagram is drawn once more, and waits for that.
+    private async Task RedrawDiagram(string name, string show)
+    {
+        await Js("document.querySelectorAll('.mermaid svg').forEach((svg) => { svg.dataset.old = '1'; })");
+        await Open("a.md");
+        await Js("[...document.querySelectorAll('[data-theme-id]')].find((b) => b.dataset.themeId !== document.documentElement.dataset.theme).click()");
+        await Js(show);
+        await Until($"document.title.startsWith('{name}') && !!{Panel}.querySelector('.mermaid svg:not([data-old])')");
+        await Js("new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))");
+    }
+
+    [EdgeFact]
+    public async Task A_jump_to_a_heading_is_not_undone_when_diagrams_are_drawn()
+    {
+        WriteLong("two.md", "Part");
+        File.AppendAllText(Path.Combine(Root, "two.md"), "```mermaid\ngraph TD\n  A --> B\n```\n");
+        File.WriteAllText(Path.Combine(Root, "a.md"), "[go](two.md#part-9)");
+        await Open("two.md");
+        await Until($"!!{Panel}.querySelector('.mermaid svg')");
+
+        await RedrawDiagram("two.md", $"{Panel}.querySelector('.prose a').click()");
+        var top = double.Parse(await Js($"{Panel}.querySelector('#part-9').getBoundingClientRect().top - {Panel}.getBoundingClientRect().top"),
+            System.Globalization.CultureInfo.InvariantCulture);
+        Assert.InRange(top, 0, 100);
+    }
+
+    [EdgeFact]
+    public async Task Redrawing_a_diagram_keeps_the_scroll_position()
+    {
+        WriteLong("two.md", "Part");
+        File.AppendAllText(Path.Combine(Root, "two.md"), "```mermaid\ngraph TD\n  A --> B --> C --> D --> E --> F\n```\n");
+        await Open("two.md");
+        await Until($"!!{Panel}.querySelector('.mermaid svg')");
+        await Js($"{Panel}.querySelector('.reader').scrollTo({{ top: 1e6, behavior: 'instant' }})");
+        var top = await Js($"{Panel}.querySelector('.reader').scrollTop");
+
+        await RedrawDiagram("two.md", "[...document.querySelectorAll('[role=tab]')].find((t) => t.textContent.includes('two.md')).click()");
+        Assert.Equal(top, await Js($"{Panel}.querySelector('.reader').scrollTop"));
+    }
+
+    [EdgeFact]
+    public async Task Going_back_cancels_a_file_that_is_still_loading()
+    {
+        await Open("a.md");
+        await Js("window.hold = (url) => url.includes('/file?'), location.hash = '#open=sub%2Fb.md'");
+        await Until("window.held.length === 1");
+        await Js("history.back()");
+        await Until("location.hash === '#open=a.md'");
+        await Js("new Promise((done) => setTimeout(done))"); // hashchange follows the new address
+        await Js("window.hold = null, window.release()");
+        await Open("hostile.md"); // by then the late answer has been handled
+        Assert.Equal("a.md hostile.md!", await Js(Tabs));
+    }
+
+    [EdgeFact]
+    public async Task An_edit_toggle_waiting_during_a_discard_opens_no_editor()
+    {
+        await Open("a.md");
+        await EditAndType();
+        await Js("window.hold = (url) => url.includes('/file?'), document.querySelector('#save-btn').click()");
+        await Until("window.held.length === 1");
+        await Js("document.querySelector('#edit-toggle-btn').click(), window.dispatchEvent(new Event('discard-changes')), window.release()");
+        await Until("window.held.length === 1"); // the reload
+        Assert.Equal("0", await Js("document.querySelectorAll('.CodeMirror').length"));
+        await Js("window.hold = null, window.release()");
+        await Until($"{Panel}.querySelector('h1')?.textContent === 'OneX#'"); // the save had already reached the disk
+    }
+
+    [EdgeFact]
+    public async Task Closing_with_the_button_keeps_the_keyboard_focus()
+    {
+        await Send("Emulation.setDeviceMetricsOverride", new { width = 1200, height = 800, deviceScaleFactor = 1, mobile = false });
+        await Open("a.md");
+        await Open("sub/b.md");
+        const string close = "(() => { const button = document.querySelector('.tab__close'); button.focus(); button.click(); })()";
+        await Js(close);
+        await Until($"({Tabs}) === 'b.md!'");
+        Assert.Contains("b.md", await Js("document.activeElement.closest('[role=tab]')?.textContent"));
+        await Js(close);
+        await Until("document.querySelector('#tabs').hidden");
+        Assert.Equal("search-input", await Js("document.activeElement.id"));
     }
 }

@@ -184,8 +184,8 @@ button {
 .app {
   display: grid;
   grid-template-columns: var(--sidebar-w) 1fr;
-  grid-template-rows: var(--topbar-h) 1fr;
-  grid-template-areas: "sidebar topbar" "sidebar main";
+  grid-template-rows: var(--topbar-h) auto 1fr;
+  grid-template-areas: "sidebar topbar" "sidebar tabs" "sidebar main";
   height: 100vh;
 }
 
@@ -231,6 +231,66 @@ button {
   display: flex;
   align-items: center;
   gap: var(--space-2);
+}
+
+/* ==========================================================================
+   Tabs
+   ========================================================================== */
+
+.tabs {
+  grid-area: tabs;
+  display: flex;
+  min-width: 0;
+  overflow-x: auto;
+  background: var(--bg-secondary);
+  border-bottom: 1px solid var(--border);
+}
+
+.tab {
+  display: flex;
+  align-items: center;
+  flex: none;
+  max-width: 220px;
+  padding-right: var(--space-1);
+  border-right: 1px solid var(--border);
+  color: var(--fg-secondary);
+}
+.tab:hover { background: var(--bg-tertiary); color: var(--fg); }
+.tab.is-active { background: var(--bg); color: var(--fg); box-shadow: inset 0 -2px 0 var(--accent); }
+
+.tab button { border: none; background: none; color: inherit; }
+.tab button:focus-visible { outline-offset: -2px; } /* the bar clips anything outside it */
+
+.tab__select {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  height: 34px;
+  padding: 0 var(--space-1) 0 var(--space-3);
+  font-size: var(--text-sm);
+}
+.tab__name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tab__unsaved { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+
+.tab__close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 24px; height: 24px;
+  padding: 0;
+  border-radius: var(--radius-sm);
+}
+.tab__close:hover { background: var(--border); }
+.tab__close .icon { width: 13px; height: 13px; }
+
+.visually-hidden {
+  position: absolute;
+  width: 1px; height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 /* ==========================================================================
@@ -459,6 +519,34 @@ button {
 .tree-row.is-open .chevron { transform: rotate(90deg); }
 .tree-row .name { overflow: hidden; text-overflow: ellipsis; }
 
+.tree-file { position: relative; }
+.tree-file__actions {
+  position: absolute;
+  inset: 0 var(--space-1) 0 auto;
+  display: flex;
+  align-items: center;
+  opacity: 0;
+}
+.tree-file__actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px; height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--fg-secondary);
+}
+.tree-file__actions button:hover { background: var(--border); color: var(--fg); }
+.tree-file__actions .icon { width: 14px; height: 14px; }
+.tree-file:is(:hover, :focus-within) .tree-file__actions { opacity: 1; }
+.tree-file:is(:hover, :focus-within) .tree-row { padding-right: 56px; } /* keeps a long name clear of the buttons */
+@media (hover: none) {
+  .tree-file .tree-file__actions { opacity: 1; }
+  .tree-file .tree-row { padding-right: 56px; }
+}
+
 .search-results { list-style: none; margin: 0; padding: 0; }
 .search-hit {
   padding: var(--space-2) var(--space-3);
@@ -479,6 +567,53 @@ button {
 .search-hit mark { background: var(--accent-soft); color: var(--accent); border-radius: 3px; padding: 0 1px; }
 
 /* ==========================================================================
+   Quick open
+   ========================================================================== */
+
+.quick-open {
+  width: min(560px, calc(100vw - 2 * var(--space-4)));
+  margin-top: 12vh;
+  padding: 0;
+  overflow: hidden;
+  color: var(--fg);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-lg);
+}
+.quick-open::backdrop { background: rgba(0, 0, 0, 0.4); }
+.quick-open input {
+  display: block;
+  width: 100%;
+  padding: var(--space-3) var(--space-4);
+  border: none;
+  outline: none; /* the only control in the dialog, and always focused */
+  background: none;
+  color: inherit;
+  font: inherit;
+}
+.quick-open input::placeholder { color: var(--fg-muted); }
+.quick-open ul {
+  max-height: 50vh;
+  margin: 0;
+  padding: 0 var(--space-2);
+  overflow-y: auto;
+  list-style: none;
+}
+.quick-open__option {
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.quick-open__option:hover { background: var(--bg-tertiary); }
+.quick-open__option[aria-selected="true"] { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
+.quick-open__folder { color: var(--fg-secondary); font-size: var(--text-xs); }
+.quick-open p { margin: 0; padding: var(--space-2) var(--space-4); color: var(--fg-secondary); font-size: var(--text-xs); }
+.quick-open p:empty { padding: 0 0 var(--space-2); }
+
+/* ==========================================================================
    Main content area
    ========================================================================== */
 
@@ -490,6 +625,12 @@ button {
   overflow: hidden;
   display: flex;
   background: var(--bg);
+}
+
+.doc {
+  flex: 1;
+  min-width: 0;
+  display: flex;
 }
 
 .reader {
@@ -586,7 +727,7 @@ button {
 
 .editor-pane__source { border-right: 1px solid var(--border); }
 
-.editor-pane__preview { position: relative; overflow-y: auto; }
+.editor-pane__preview { position: relative; overflow-y: auto; overflow-anchor: none; } /* scroll-sync.js keeps the position */
 .editor-pane__preview .reader__inner { max-width: 100%; padding: var(--space-6); }
 
 .pane-label {
@@ -627,6 +768,11 @@ button {
 }
 
 .prose > *:first-child { margin-top: 0; }
+
+/* The match of an opened search result, or its block if the match itself can't be seen */
+::highlight(search-match) { background-color: var(--accent); color: var(--accent-fg); }
+.prose .search-match { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--radius-sm); }
+.prose tr.search-match { outline-offset: -2px; } /* the table clips anything outside it */
 
 .prose h1, .prose h2, .prose h3, .prose h4, .prose h5, .prose h6 {
   color: var(--fg);
@@ -782,7 +928,7 @@ button {
 @media (max-width: 768px) {
   .app {
     grid-template-columns: 1fr;
-    grid-template-areas: "topbar" "main";
+    grid-template-areas: "topbar" "tabs" "main";
   }
   .sidebar {
     position: fixed;
@@ -812,7 +958,7 @@ button {
 }
 
 @media print {
-  .sidebar, .topbar, .toc, .scrim, .toast, .heading-anchor, .editor-pane__source, .pane-label { display: none !important; }
-  .app, .main, .reader, .editor-pane, .editor-pane__preview { display: block; height: auto; overflow: visible; contain: none; }
+  .sidebar, .topbar, .tabs, .toc, .scrim, .toast, .heading-anchor, .editor-pane__source, .pane-label { display: none !important; }
+  .app, .main, .doc, .reader, .editor-pane, .editor-pane__preview { display: block; height: auto; overflow: visible; contain: none; }
   .reader__inner { max-width: none; padding: 0; }
 }

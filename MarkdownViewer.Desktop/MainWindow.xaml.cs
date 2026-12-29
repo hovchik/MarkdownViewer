@@ -6,7 +6,9 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.VisualBasic.FileIO;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Win32;
 using MarkdownViewer;
@@ -29,6 +31,11 @@ public partial class MainWindow : Window
     /// <summary>Whether the page has unsaved edits; the page reports every change of this.</summary>
     private bool _dirty;
 
+    /// <summary>Completed when the page reports that it has dropped its edits and their recovery copies.</summary>
+    private TaskCompletionSource _discarded = new();
+
+    private bool _closeWithoutAsking;
+
     private readonly SemaphoreSlim _openLock = new(1, 1);
 
     public MainWindow(string? filePath)
@@ -38,6 +45,10 @@ public partial class MainWindow : Window
         Loaded += MainWindow_Loaded;
         Closing += MainWindow_Closing;
         Closed += MainWindow_Closed;
+        // The page refreshes on focus, which WebView2 may not report when the window is activated.
+        Activated += (_, _) => _ = DispatchToPageAsync("new Event('focus')");
+        // Windows is shutting down: don't hold it up, the recovery copies bring unsaved text back.
+        Application.Current.SessionEnding += (_, _) => _closeWithoutAsking = true;
     }
 
     private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
@@ -46,7 +57,8 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Resolves the given file path to a workspace (its containing folder) and opens it.
+    /// Resolves the given file path to a workspace (the current one if the file is in it, otherwise
+    /// its containing folder) and opens it.
     /// Used for the initial launch and whenever the user opens a different file via the
     /// Open dialog, Recent Files, or drag-and-drop.
     /// </summary>
@@ -65,13 +77,15 @@ public partial class MainWindow : Window
         await _openLock.WaitAsync();
         try
         {
-            if (!await ConfirmDiscardAsync()) return;
-
             var (rootPath, openRelativePath) = resolve();
             var sameRoot = string.Equals(rootPath, _currentRootPath, StringComparison.OrdinalIgnoreCase);
+            WebApplication? previous = null;
 
             if (!sameRoot)
             {
+                var agreed = _dirty;
+                if (!ConfirmDiscard()) return;
+
                 WebView.Visibility = Visibility.Collapsed;
                 LoadingPanel.Visibility = Visibility.Visible;
 
@@ -89,12 +103,25 @@ public partial class MainWindow : Window
                 });
 
                 if (WebView.CoreWebView2 is null) await InitializeWebViewAsync();
+                var app = await starting;
 
-                var previous = _app;
-                _app = await starting;
+                // Only now, so a server that can't start costs no edits.
+                if (_dirty)
+                {
+                    // Edits can still be reported after the question above was skipped.
+                    if (!agreed && !ConfirmDiscard())
+                    {
+                        _ = StopAsync(app);
+                        ShowPage();
+                        return;
+                    }
+                    await DiscardAsync();
+                }
+
+                previous = _app;
+                _app = app;
                 _baseAddress = new Uri(_app.Urls.First());
                 _currentRootPath = rootPath;
-                if (previous is not null) _ = StopAsync(previous);
             }
 
             // For a file in the current workspace only the #hash changes, so the page isn't reloaded.
@@ -103,12 +130,12 @@ public partial class MainWindow : Window
                 var hash = openRelativePath is null ? "" : $"#open={Uri.EscapeDataString(openRelativePath)}";
                 WebView.CoreWebView2!.Navigate(new Uri(_baseAddress!, hash).AbsoluteUri);
             }
+            if (previous is not null) _ = StopAsync(previous);
 
             if (openRelativePath is not null && WorkspaceService.IsMarkdownFile(openRelativePath))
-                RecentFilesStore.Add(Path.Combine(rootPath, openRelativePath));
+                RecentFilesStore.Add(Path.GetFullPath(openRelativePath, rootPath));
 
-            WebView.Visibility = Visibility.Visible;
-            LoadingPanel.Visibility = Visibility.Collapsed;
+            ShowPage();
         }
         catch (WebView2RuntimeNotFoundException)
         {
@@ -126,6 +153,12 @@ public partial class MainWindow : Window
         {
             _openLock.Release();
         }
+    }
+
+    private void ShowPage()
+    {
+        WebView.Visibility = Visibility.Visible;
+        LoadingPanel.Visibility = Visibility.Collapsed;
     }
 
     private async Task InitializeWebViewAsync()
@@ -154,19 +187,55 @@ public partial class MainWindow : Window
         !_dirty || MessageBox.Show(this, "You have unsaved changes. Discard them?", "Markdown Viewer",
             MessageBoxButton.OKCancel, MessageBoxImage.Warning, MessageBoxResult.Cancel) == MessageBoxResult.OK;
 
-    private async Task<bool> ConfirmDiscardAsync()
+    /// <summary>Lets the page drop its edits and delete their recovery copies, for which it needs its server.</summary>
+    private async Task DiscardAsync()
     {
-        if (!ConfirmDiscard()) return false;
-        if (_dirty)
+        _discarded = new TaskCompletionSource();
+        try
         {
-            await WebView.CoreWebView2.ExecuteScriptAsync("window.dispatchEvent(new Event('discard-changes'))");
-            _dirty = false;
+            await DispatchAndWaitAsync().WaitAsync(TimeSpan.FromSeconds(3));
         }
-        return true;
+        catch { /* the page hangs or has crashed; the user has agreed to discard, so go on */ }
+        _dirty = false;
+
+        async Task DispatchAndWaitAsync()
+        {
+            await DispatchToPageAsync("new Event('discard-changes')");
+            await _discarded.Task;
+        }
     }
 
-    private void MainWindow_Closing(object? sender, System.ComponentModel.CancelEventArgs e) =>
-        e.Cancel = !ConfirmDiscard();
+    /// <summary>Raises an event, given as a JavaScript expression, on the page's window object.</summary>
+    private async Task DispatchToPageAsync(string eventExpression)
+    {
+        if (WebView.CoreWebView2 is { } page)
+            await page.ExecuteScriptAsync($"window.dispatchEvent({eventExpression})");
+    }
+
+    private void MainWindow_Closing(object? sender, System.ComponentModel.CancelEventArgs e)
+    {
+        if (_closeWithoutAsking || !_dirty) return;
+
+        // Closing can't wait for the page, so stay open and close again when it is done.
+        e.Cancel = true;
+        Dispatcher.BeginInvoke(ConfirmCloseAsync);
+    }
+
+    private async Task ConfirmCloseAsync()
+    {
+        await _openLock.WaitAsync();
+        try
+        {
+            if (!ConfirmDiscard()) return;
+            if (_dirty) await DiscardAsync();
+            _closeWithoutAsking = true;
+        }
+        finally
+        {
+            _openLock.Release();
+        }
+        Close();
+    }
 
     private static async Task StopAsync(WebApplication app)
     {
@@ -189,12 +258,15 @@ public partial class MainWindow : Window
     private void CoreWebView2_NavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
     {
         if (!Uri.TryCreate(e.Uri, UriKind.Absolute, out var uri)
-            || uri.GetLeftPart(UriPartial.Authority) == _baseAddress?.GetLeftPart(UriPartial.Authority))
+            || IsOwnAddress(uri))
             return;
 
         e.Cancel = true;
         OpenExternal(uri);
     }
+
+    private bool IsOwnAddress(Uri uri) =>
+        uri.GetLeftPart(UriPartial.Authority) == _baseAddress?.GetLeftPart(UriPartial.Authority);
 
     private void CoreWebView2_NewWindowRequested(object? sender, CoreWebView2NewWindowRequestedEventArgs e)
     {
@@ -207,7 +279,7 @@ public partial class MainWindow : Window
         if (uri.IsFile)
         {
             // Deferred: showing a dialog inside a WebView2 event handler can deadlock it.
-            if (File.Exists(uri.LocalPath) && WorkspaceService.IsMarkdownFile(uri.LocalPath))
+            if (IsExistingMarkdownFile(uri.LocalPath))
                 Dispatcher.BeginInvoke(() => OpenAsync(uri.LocalPath));
         }
         else if (uri.Scheme is "http" or "https" or "mailto") // other schemes could launch arbitrary programs
@@ -280,6 +352,9 @@ public partial class MainWindow : Window
     {
         try
         {
+            // A late message from the previous workspace's page must not act on the current one.
+            if (!IsOwnAddress(new Uri(e.Source))) return;
+
             using var doc = JsonDocument.Parse(e.WebMessageAsJson);
             switch (doc.RootElement.GetProperty("type").GetString())
             {
@@ -290,9 +365,68 @@ public partial class MainWindow : Window
                 case "dirty":
                     _dirty = doc.RootElement.GetProperty("value").GetBoolean();
                     break;
+                case "discarded":
+                    _discarded.TrySetResult();
+                    break;
+                case "delete":
+                    // The page waits for an answer to every delete, so a missing path is refused there too.
+                    var path = doc.RootElement.TryGetProperty("path", out var value) && value.ValueKind == JsonValueKind.String
+                        ? value.GetString()
+                        : null;
+                    Dispatcher.BeginInvoke(() => DeleteAsync(path));
+                    break;
+                case "open-dropped":
+                    // The page can't see real paths, and is not trusted to name one.
+                    var dropped = e.AdditionalObjects.OfType<CoreWebView2File>().Select(f => f.Path).FirstOrDefault(IsExistingMarkdownFile);
+                    if (dropped is not null) Dispatcher.BeginInvoke(() => OpenAsync(dropped));
+                    break;
             }
         }
         catch { /* ignore malformed messages */ }
+    }
+
+    /// <summary>Moves a file of the workspace to the Recycle Bin and always tells the page how that went.</summary>
+    private async Task DeleteAsync(string? path)
+    {
+        var deleted = false;
+        string? error = null;
+        try
+        {
+            var workspace = _app!.Services.GetRequiredService<WorkspaceService>();
+            var fullPath = workspace.ResolveSafePath(path);
+            error = !WorkspaceService.IsMarkdownFile(fullPath) ? "Only .md, .markdown, or .mdx files can be deleted."
+                : !File.Exists(fullPath) ? "File not found."
+                : WhyNoRecycleBin(workspace.RootPath);
+            if (error is null)
+            {
+                // AllDialogs, so Windows asks before it deletes a file for good that doesn't fit in the Recycle Bin.
+                FileSystem.DeleteFile(fullPath, UIOption.AllDialogs, RecycleOption.SendToRecycleBin, UICancelOption.ThrowException);
+                deleted = !File.Exists(fullPath);
+            }
+        }
+        catch (OperationCanceledException) { /* the user chose to keep the file */ }
+        catch (Exception ex) { error = ex.Message; }
+
+        var detail = JsonSerializer.Serialize(new { path, deleted, error });
+        await DispatchToPageAsync($"new CustomEvent('delete-result', {{ detail: {detail} }})");
+    }
+
+    /// <summary>Returns why files in the folder might be deleted for good, or null on a fixed local drive.</summary>
+    private static string? WhyNoRecycleBin(string folder)
+    {
+        // A link can lead to a network drive. Below the workspace root, ResolveSafePath refuses links.
+        for (var d = new DirectoryInfo(folder); d is not null; d = d.Parent)
+        {
+            if (d.LinkTarget is not null)
+                return "This workspace is opened through a link, so it may have no Recycle Bin. Delete the file in File Explorer.";
+        }
+
+        try
+        {
+            if (new DriveInfo(Path.GetPathRoot(folder)!).DriveType == DriveType.Fixed) return null;
+        }
+        catch (ArgumentException) { /* a network path has no drive letter */ }
+        return "This drive may have no Recycle Bin. Delete the file in File Explorer.";
     }
 
     private void ShowOpenFileDialog()
@@ -353,7 +487,7 @@ public partial class MainWindow : Window
         if (e.Data.GetData(DataFormats.FileDrop) is not string[] files || files.Length == 0)
             return false;
 
-        var candidate = files.FirstOrDefault(f => File.Exists(f) && WorkspaceService.IsMarkdownFile(f));
+        var candidate = files.FirstOrDefault(IsExistingMarkdownFile);
         if (candidate is null)
             return false;
 
@@ -361,13 +495,14 @@ public partial class MainWindow : Window
         return true;
     }
 
+    private static bool IsExistingMarkdownFile(string path) => File.Exists(path) && WorkspaceService.IsMarkdownFile(path);
+
     private void ShowError(string message)
     {
         // Once a workspace is open, keep showing it and report the problem in a dialog instead.
         if (_app is not null)
         {
-            WebView.Visibility = Visibility.Visible;
-            LoadingPanel.Visibility = Visibility.Collapsed;
+            ShowPage();
             MessageBox.Show(this, message, "Markdown Viewer", MessageBoxButton.OK, MessageBoxImage.Error);
             return;
         }
@@ -380,11 +515,13 @@ public partial class MainWindow : Window
     /// Decides the workspace root and, if a specific file was opened, its path relative to
     /// that root (so the frontend can deep-link straight to it via #open=...).
     /// </summary>
-    private static (string RootPath, string? OpenRelativePath) ResolveWorkspace(string? filePath)
+    private (string RootPath, string? OpenRelativePath) ResolveWorkspace(string? filePath)
     {
         if (!string.IsNullOrWhiteSpace(filePath) && File.Exists(filePath))
         {
             var fullPath = Path.GetFullPath(filePath);
+            if (ToWorkspacePath(fullPath) is { } relativePath) return (_currentRootPath!, relativePath);
+
             var folder = Path.GetDirectoryName(fullPath)!;
             return (folder, Path.GetFileName(fullPath));
         }
@@ -410,6 +547,23 @@ public partial class MainWindow : Window
         }
 
         return (notesFolder, null);
+    }
+
+    /// <summary>The path relative to the open workspace, or null if the file is not in it.</summary>
+    private string? ToWorkspacePath(string fullPath)
+    {
+        if (_app is null) return null;
+
+        var workspace = _app.Services.GetRequiredService<WorkspaceService>();
+        var relativePath = workspace.ToRelative(fullPath);
+        try
+        {
+            // Compared because ResolveSafePath reads "\\server\share\a.md" as a path below the root.
+            return string.Equals(workspace.ResolveSafePath(relativePath), fullPath, StringComparison.OrdinalIgnoreCase)
+                ? relativePath
+                : null;
+        }
+        catch (InvalidWorkspacePathException) { return null; }
     }
 
     private async void MainWindow_Closed(object? sender, EventArgs e)
