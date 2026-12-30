@@ -163,6 +163,7 @@ async function print(container, { toast }) {
   const style = document.createElement("style");
   style.textContent = css + DIAGRAM_CSS + PRINT_CSS;
   document.head.append(style);
+  document.body.prepend(container); // diagrams share ids, and the first arrowhead in the page counts, even a hidden one
   const root = document.documentElement;
   const { theme } = root.dataset;
   root.dataset.theme = "light";

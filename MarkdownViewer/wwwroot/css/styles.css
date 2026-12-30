@@ -946,6 +946,10 @@ button {
   .editor-pane__source { border-right: none; border-bottom: 1px solid var(--border); }
 }
 
+@media (max-width: 480px) {
+  .topbar__meta { display: none; } /* the buttons need the room */
+}
+
 .scrim {
   display: none;
   position: fixed;

@@ -2,6 +2,7 @@
 // Markdown Viewer — frontend application (vanilla JS, no build step)
 // Talks to the ASP.NET Core minimal API in AppHost.cs.
 // ============================================================================
+import { exportHtml, exportPdf } from "./export.js";
 import { createQuickOpen } from "./quick-open.js";
 import { sourceLine, syncScroll } from "./scroll-sync.js";
 
@@ -55,8 +56,9 @@ import { sourceLine, syncScroll } from "./scroll-sync.js";
     editToggleBtn: $("#edit-toggle-btn"),
     saveBtn: $("#save-btn"),
     themeToggleBtn: $("#theme-toggle-btn"),
-    themePicker: $("#theme-picker"),
     themeMenu: $("#theme-menu"),
+    exportBtn: $("#export-btn"),
+    exportMenu: $("#export-menu"),
     openFileBtn: $("#open-file-btn"),
     newFileBtn: $("#new-file-btn"),
     toast: $("#toast"),
@@ -144,6 +146,44 @@ import { sourceLine, syncScroll } from "./scroll-sync.js";
     return '<svg class="icon" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>';
   }
 
+  /** Lets `button` open `list`, a role="menu" next to it. `choose` gets the item picked. Returns a function that closes it. */
+  function createMenu(button, list, choose) {
+    const close = () => {
+      if (list.contains(document.activeElement)) button.focus();
+      list.hidden = true;
+      button.setAttribute("aria-expanded", "false");
+    };
+
+    button.addEventListener("click", () => {
+      if (!list.hidden) return close();
+      list.hidden = false;
+      button.setAttribute("aria-expanded", "true");
+      list.querySelector("[aria-checked=true], [role=menuitem]").focus();
+    });
+    list.addEventListener("click", (e) => {
+      const item = e.target.closest("button");
+      if (!item) return;
+      close();
+      choose(item);
+    });
+    list.addEventListener("keydown", (e) => {
+      if (e.key === "Tab") return close(); // the browser then moves on from the button
+      const items = [...list.querySelectorAll("button")];
+      const index = items.indexOf(document.activeElement);
+      const target = { ArrowUp: index - 1, ArrowDown: index + 1, Home: 0, End: -1 }[e.key];
+      if (target === undefined) return;
+      e.preventDefault();
+      items.at(target % items.length).focus();
+    });
+    document.addEventListener("click", (e) => {
+      if (!list.contains(e.target) && !button.contains(e.target)) close();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") close();
+    });
+    return close;
+  }
+
   // ==========================================================================
   // Document state
   // ==========================================================================
@@ -180,10 +220,26 @@ import { sourceLine, syncScroll } from "./scroll-sync.js";
   // ==========================================================================
 
   const draftUrl = (path) => `/draft?path=${encodeURIComponent(path)}`;
-  const removeDraft = (path) => api(draftUrl(path), { method: "DELETE" });
+  const removeDraft = (path, doc) => draftRequest(path, doc, { method: "DELETE" });
 
-  // A file that is opened again must not lose its new draft to the old tab's deletion, so new tabs wait for these.
-  let closedDrafts = Promise.resolve();
+  // By path: the last request, and the document whose text is stored. A rename or a closed tab frees a path for another one.
+  const draftSlots = new Map();
+
+  /** One request at a time per path, whichever tab it is from. Does not remove what another document has stored since. */
+  function draftRequest(path, doc, options) {
+    const key = comparablePath(path);
+    const slot = draftSlots.get(key) ?? { last: Promise.resolve(), doc: null };
+    draftSlots.set(key, slot);
+    const send = async () => {
+      const remove = options.method === "DELETE";
+      if (remove && slot.doc && slot.doc !== doc) return;
+      slot.doc = remove ? null : doc; // before the request, which may succeed without an answer
+      await api(draftUrl(path), options);
+    };
+    return (slot.last = slot.last.then(send, send));
+  }
+
+  let closedDrafts = Promise.resolve(); // the queues of closed tabs
   let draftFailed = false;
 
   function scheduleDraft(doc) {
@@ -213,7 +269,7 @@ import { sourceLine, syncScroll } from "./scroll-sync.js";
     const { path, draftPath } = doc;
     if (!isDirty(doc)) {
       if (!draftPath) return;
-      await Promise.all([...new Set([draftPath, path])].map(removeDraft)); // both, if moving it was cut short
+      await Promise.all([...new Set([draftPath, path])].map((p) => removeDraft(p, doc))); // both, if moving it was cut short
       doc.draftPath = null;
       return;
     }
@@ -221,12 +277,12 @@ import { sourceLine, syncScroll } from "./scroll-sync.js";
     const body = JSON.stringify({ content: doc.cm.getValue(doc.eol), baseModifiedUtc: doc.modifiedUtc });
     // On Windows, names that differ only in case share one draft file. Removing the old one later would remove the new one.
     const sameFile = draftPath?.toLowerCase() === path.toLowerCase();
-    if (sameFile && draftPath !== path) await removeDraft(draftPath);
+    if (sameFile && draftPath !== path) await removeDraft(draftPath, doc);
     if (!draftPath || sameFile) doc.draftPath = path; // before the request, which may succeed without an answer
-    await api(draftUrl(path), { method: "PUT", body });
+    await draftRequest(path, doc, { method: "PUT", body });
     draftFailed = false;
     if (doc.draftPath !== path) {
-      await removeDraft(doc.draftPath);
+      await removeDraft(doc.draftPath, doc);
       doc.draftPath = path;
     }
   }
@@ -305,31 +361,9 @@ import { sourceLine, syncScroll } from "./scroll-sync.js";
       </li>`).join("");
   }
 
-  function openThemeMenu() {
-    els.themeMenu.hidden = false;
-    els.themeToggleBtn.setAttribute("aria-expanded", "true");
-  }
-  function closeThemeMenu() {
-    els.themeMenu.hidden = true;
-    els.themeToggleBtn.setAttribute("aria-expanded", "false");
-  }
-
-  els.themeToggleBtn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    els.themeMenu.hidden ? openThemeMenu() : closeThemeMenu();
-  });
-  els.themeMenu.addEventListener("click", (e) => {
-    const btn = e.target.closest(".theme-menu__item");
-    if (!btn) return;
-    document.cookie = `md-viewer-theme=${btn.dataset.themeId}; max-age=31536000; path=/; samesite=strict`;
-    applyTheme(btn.dataset.themeId);
-    closeThemeMenu();
-  });
-  document.addEventListener("click", (e) => {
-    if (!els.themePicker.contains(e.target)) closeThemeMenu();
-  });
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") closeThemeMenu();
+  createMenu(els.themeToggleBtn, els.themeMenu, (item) => {
+    document.cookie = `md-viewer-theme=${item.dataset.themeId}; max-age=31536000; path=/; samesite=strict`;
+    applyTheme(item.dataset.themeId);
   });
 
   // ==========================================================================
@@ -387,7 +421,8 @@ import { sourceLine, syncScroll } from "./scroll-sync.js";
         startOnLoad: false,
         theme: isDarkTheme(theme) ? "dark" : "default",
         securityLevel: "strict",
-        fontFamily: "IBM Plex Sans",
+        // With its fallbacks: a label in a script the first font lacks is then measured in the font it is exported in.
+        fontFamily: getComputedStyle(document.documentElement).getPropertyValue("--font-ui"),
       });
       await mermaid.run({ nodes: nodes.filter((el) => el.isConnected) });
     } catch (e) {
@@ -1099,7 +1134,7 @@ import { sourceLine, syncScroll } from "./scroll-sync.js";
       diagramTheme: currentTheme(),
       tocObserver: null, wordCount: 0,
       work: Promise.resolve(), busy: 0,
-      draftPath: null, draftTimer: null, draftChain: closedDrafts,
+      draftPath: null, draftTimer: null, draftChain: Promise.resolve(),
       noticed: null, misses: 0,
       stale: false, closed: false,
     };
@@ -1352,6 +1387,7 @@ import { sourceLine, syncScroll } from "./scroll-sync.js";
         cm.setValue(data.rawContent);
         cm.setSelections(selections, undefined, { scroll: false });
         cm.scrollTo(left, top);
+        cm.clearHistory(); // undo would bring back the old text, and saving that would not ask: its base is the new version
         doc.savedGeneration = cm.changeGeneration(true);
       });
       return;
@@ -1376,6 +1412,8 @@ import { sourceLine, syncScroll } from "./scroll-sync.js";
 
   function updateTopbar() {
     els.editToggleBtn.disabled = !active;
+    els.exportBtn.disabled = !active;
+    if (!active) closeExportMenu();
     els.editToggleBtn.classList.toggle("btn--active", !!active?.cm);
     els.saveBtn.hidden = !active?.cm;
     els.saveBtn.disabled = !active || !isDirty(active);
@@ -1580,6 +1618,21 @@ import { sourceLine, syncScroll } from "./scroll-sync.js";
 
   els.editToggleBtn.addEventListener("click", toggleEditMode);
   els.saveBtn.addEventListener("click", saveCurrentFile);
+
+  // ==========================================================================
+  // Export
+  // ==========================================================================
+
+  const closeExportMenu = createMenu(els.exportBtn, els.exportMenu, async (item) => {
+    const doc = active;
+    if (doc.stale) await doc.work; // its text is being loaded
+    if (doc.closed) return;
+    const run = item.dataset.format === "html" ? exportHtml : exportPdf;
+    run({
+      markdown: doc.cm ? doc.cm.getValue(doc.eol) : doc.raw,
+      path: doc.path, name: nameOf(doc.path), renderProse, toast: showToast,
+    });
+  });
 
   // ==========================================================================
   // New file

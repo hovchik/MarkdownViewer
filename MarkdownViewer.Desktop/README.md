@@ -28,17 +28,34 @@ project, and press F5.
 
 ## Opening a file
 
-Right-click any `.md` file in Windows Explorer → **Open with** → **Choose another app** → browse
-to `MarkdownViewer.Desktop.exe` (in `bin\Debug\net10.0-windows\` after building, or wherever you
-publish it) → check "Always use this app to open .md files" if you want it to stick. Windows
-passes the file's path as a command-line argument, which the app uses to:
+After [installing](#publishing-and-the-installer), right-click a `.md`, `.markdown` or `.mdx` file
+in Windows Explorer → **Open with** → **Markdown Viewer**. Without the installer, use **Choose
+another app** and browse to `MarkdownViewer.Desktop.exe` (in `bin\Debug\net10.0-windows\` after
+building). Windows passes the file's path as a command-line argument; the app makes that file's
+**folder** the workspace (so you'll see its sibling files in the sidebar too) and opens the file.
 
-1. Set the workspace root to that file's **folder** (so you'll see its sibling files in the
-   sidebar too, not just the one file).
-2. Open that file immediately via the same `#open=<path>` deep link the web app supports.
+In a running window you can also open a file with the **Open** button, the **File** menu (which also
+has **Open Folder** and **Recent Files**) or by dropping it on the window. A file inside the current
+workspace, subfolders included, opens in a new tab and the workspace stays. A file elsewhere makes
+its folder the new workspace and replaces the open tabs, after asking if any has unsaved changes.
 
 Launching the .exe directly with no file (e.g. from the Start menu) opens a default
 `Documents\Markdown Viewer Notes` folder instead, seeded with a short welcome note on first run.
+
+## What the desktop app adds
+
+The features of the web app are described in [its README](../MarkdownViewer/README.md). In addition:
+
+- **Delete**: the button on a file in the list, or the `Delete` key. After a confirmation the file
+  goes to the Recycle Bin. This works only on fixed local drives: on a network or removable drive,
+  or when the workspace is opened through a link, the app refuses; delete in File Explorer instead.
+- **Closing the window** with unsaved changes asks before discarding them. When Windows shuts down
+  there is no question, and the changes come back from their recovery copies.
+- **Drafts** (recovery copies of unsaved text) are stored unencrypted in
+  `%LOCALAPPDATA%\MarkdownViewer\drafts` until saved or discarded. They come back when a folder that
+  contains the file is open again. The environment variable `Drafts__Path` moves them.
+
+`Ctrl+P` (quick open) has not been tried with a real keyboard in the desktop window.
 
 ## How it's wired up
 
@@ -51,12 +68,38 @@ Launching the .exe directly with no file (e.g. from the Start menu) opens a defa
   `http://127.0.0.1:<port>/#open=<file>`.
 - Closing the window stops the in-process web host.
 
-## Publishing a standalone .exe
+## Publishing and the installer
+
+The installer needs [Inno Setup 6](https://jrsoftware.org/isinfo.php); the last command expects it
+installed for the current user. From the solution root, in PowerShell:
 
 ```powershell
-dotnet publish MarkdownViewer.Desktop -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true
+dotnet restore MarkdownViewer.Desktop -r win-x64
+dotnet clean MarkdownViewer.Desktop -c Release -r win-x64
+$publish = "MarkdownViewer.Desktop\bin\Release\net10.0-windows\win-x64\publish"
+if (Test-Path $publish) { Remove-Item -Recurse -Force $publish }
+dotnet publish MarkdownViewer.Desktop -c Release -r win-x64 --self-contained true -p:DebugType=none
+& "$publish\MarkdownViewer.Desktop.exe"   # check that it starts, then close it
+& "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer\MarkdownViewer.iss
 ```
 
-This produces an `.exe` plus the `wwwroot` folder it needs next to it under
-`MarkdownViewer.Desktop\bin\Release\net10.0-windows\win-x64\publish\` that don't require the
-.NET runtime to be separately installed (the WebView2 Runtime is still required, as noted above).
+The publish folder holds the app with the .NET runtime, so the target PC needs no .NET (the WebView2
+Runtime is still required, as noted above). `-p:DebugType=none`, after the clean and the delete,
+keeps local paths of the build machine out of the files. The installer is written to
+`installer\Output\MarkdownViewerSetup.exe`. Its version is `<Version>` in the project file.
+
+What the installer does:
+
+- Installs for the current user only, without administrator rights, to
+  `%LOCALAPPDATA%\Programs\Markdown Viewer`, with a Start menu entry. 64-bit x86 Windows only.
+- Offers **Markdown Viewer** under "Open with" for `.md`, `.markdown` and `.mdx`.
+- Is not signed, so Windows may warn before running it.
+- Does not make itself the default for `.md` and changes no default you have chosen. But where a
+  file type has no chosen or default program, Windows uses the only registered one and asks when
+  there are several. So `.mdx` files may start to open in Markdown Viewer if nothing else handles
+  them, and for `.markdown`, if one other program (such as VS Code) handles it, Windows may ask which
+  to use. Uninstalling undoes this.
+- Uninstalling (Windows Settings) is meant to remove the program and its registration and to leave
+  your documents and drafts.
+
+Installing, upgrading and uninstalling have not been tested.

@@ -114,10 +114,10 @@ public abstract class BrowserHarness : IAsyncLifetime
             _edge.Dispose();
         }
         await _app.DisposeAsync();
-        for (var attempt = 0; ; attempt++)
+        for (var attempt = 0; ; attempt++) // up to 30 s: on a busy computer Edge can hold its profile for a while
         {
             try { Directory.Delete(_temp, recursive: true); return; }
-            catch (Exception e) when (attempt < 20 && e is IOException or UnauthorizedAccessException) { await Task.Delay(100); }
+            catch (Exception e) when (attempt < 300 && e is IOException or UnauthorizedAccessException) { await Task.Delay(100); }
         }
     }
 
@@ -148,14 +148,18 @@ public abstract class BrowserHarness : IAsyncLifetime
         return reply.GetProperty("result").GetProperty("value").GetString()!;
     }
 
-    protected async Task Until(string condition)
+    protected async Task Until(string condition) =>
+        Assert.True(await IsMet(condition, seconds: 10), $"Timed out waiting for: {condition}");
+
+    private async Task<bool> IsMet(string condition, int seconds)
     {
         var limit = Stopwatch.StartNew();
         while (await Js(condition) != "true")
         {
-            Assert.True(limit.Elapsed < TimeSpan.FromSeconds(10), $"Timed out waiting for: {condition}");
+            if (limit.Elapsed >= TimeSpan.FromSeconds(seconds)) return false;
             await Task.Delay(50);
         }
+        return true;
     }
 
     protected Task Navigate(string hash = "") => Send("Page.navigate", new { url = $"{_app.Urls.First()}/{hash}" });
@@ -164,7 +168,10 @@ public abstract class BrowserHarness : IAsyncLifetime
     {
         await Navigate($"#open={Uri.EscapeDataString(path)}");
         // Before the page has loaded, a new address replaces the history entry instead of adding one.
-        await Until($"document.readyState === 'complete' && document.title.startsWith('{Path.GetFileName(path)}')");
+        var loaded = $"document.readyState === 'complete' && document.title.startsWith('{Path.GetFileName(path)}')";
+        if (await IsMet(loaded, seconds: 30)) return; // the first load can be slow on a busy computer
+        Assert.Fail($"{path} did not open. The page shows: " + await Js(
+            "JSON.stringify({ readyState: document.readyState, title: document.title, address: location.href, lastToast: document.querySelector('#toast')?.textContent })"));
     }
 
     protected async Task EditAndType()
