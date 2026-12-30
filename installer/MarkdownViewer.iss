@@ -42,7 +42,7 @@ Name: "{userdesktop}\Markdown Viewer"; Filename: "{app}\{#Exe}"; Tasks: desktopi
 [Run]
 Filename: "{app}\{#Exe}"; Description: "{cm:LaunchProgram,Markdown Viewer}"; Flags: postinstall nowait skipifsilent
 ; Windows lets only the user replace a default program that was chosen before.
-Filename: "ms-settings:defaultapps?registeredAppUser=Markdown%20Viewer"; Description: "Open Windows Settings to confirm Markdown Viewer for .md files"; Flags: postinstall shellexec nowait skipifsilent; Tasks: associate; Check: not IsChosen('.md')
+Filename: "ms-settings:defaultapps?registeredAppUser=Markdown%20Viewer"; Description: "Open Windows Settings to confirm Markdown Viewer for these file types"; Flags: postinstall shellexec nowait skipifsilent; Tasks: associate; Check: not (IsChosen('.md') and IsChosen('.markdown') and IsChosen('.mdx'))
 
 [Registry]
 ; Not "Applications\{exe}": every copy of the app shares that key, and it may be the user's default for .md.
@@ -73,15 +73,12 @@ Root: HKCU; Subkey: "Software\Classes\{#Ext}"; ValueType: string; ValueData: "Ma
 #expr FileType
 
 [Code]
-function DefaultOf(Ext: String): String;
-begin
-  if not RegQueryStringValue(HKCU, 'Software\Classes\' + Ext, '', Result) then Result := '';
-end;
-
-{ Another program's entry stays: it could not be restored on uninstall. }
+{ Another program's entry stays, also one for all users: HKCR shows both. }
 function IsFree(Ext: String): Boolean;
+var
+  Id: String;
 begin
-  Result := (DefaultOf(Ext) = '') or (DefaultOf(Ext) = 'MarkdownViewer.Document');
+  Result := not RegQueryStringValue(HKCR, Ext, '', Id) or (Id = '') or (Id = 'MarkdownViewer.Document');
 end;
 
 function IsChosen(Ext: String): Boolean;
@@ -93,8 +90,11 @@ begin
 end;
 
 procedure Release(Ext: String);
+var
+  Id: String;
 begin
-  if DefaultOf(Ext) = 'MarkdownViewer.Document' then RegDeleteValue(HKCU, 'Software\Classes\' + Ext, '');
+  if RegQueryStringValue(HKCU, 'Software\Classes\' + Ext, '', Id) and (Id = 'MarkdownViewer.Document') then
+    RegDeleteValue(HKCU, 'Software\Classes\' + Ext, '');
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
