@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
@@ -20,6 +21,9 @@ public class DraftStore(IConfiguration config, IWebHostEnvironment env, Workspac
 
     private static readonly string ProcessName = Process.GetCurrentProcess().ProcessName;
 
+    // Older drafts that were passed over for a newer one of the same document: file, what was served, time written.
+    private readonly ConcurrentDictionary<string, (string Served, DateTime Written)> _superseded = new();
+
     /// <summary>Tells whether the process with this id and name still runs. Replaceable for tests.</summary>
     public Func<int, string, bool> IsLiveOwner { get; set; } = (id, name) =>
     {
@@ -34,7 +38,7 @@ public class DraftStore(IConfiguration config, IWebHostEnvironment env, Workspac
     /// <summary>The drafts for files in this workspace. Those left by processes that ended become ours.</summary>
     public List<Draft> List()
     {
-        var drafts = new Dictionary<string, Draft>();
+        var drafts = new Dictionary<string, (Draft Draft, DateTime Written)>();
         try
         {
             var folder = Folder();
@@ -55,13 +59,15 @@ public class DraftStore(IConfiguration config, IWebHostEnvironment env, Workspac
                     if (!resolved.Equals(path, WorkspaceService.PathComparison)) continue;
 
                     var own = OwnFile(folder, path);
-                    if (drafts.ContainsKey(own)) continue;
-                    if (OwnerId(file) != Environment.ProcessId)
+                    var foreign = OwnerId(file) != Environment.ProcessId;
+                    if (foreign && IsLiveOwner(OwnerId(file), owner)) continue;
+                    if (drafts.TryGetValue(own, out var served))
                     {
-                        if (IsLiveOwner(OwnerId(file), owner)) continue;
-                        File.Move(file.FullName, own); // fails if we have one, which must not be overwritten
+                        if (file.LastWriteTimeUtc < served.Written) _superseded[file.FullName] = (own, file.LastWriteTimeUtc);
+                        continue;
                     }
-                    drafts.Add(own, new Draft(workspace.ToRelativeOnDisk(path), content, stored.BaseModifiedUtc));
+                    if (foreign) File.Move(file.FullName, own); // fails if we have one, which must not be overwritten
+                    drafts.Add(own, (new Draft(workspace.ToRelativeOnDisk(path), content, stored.BaseModifiedUtc), file.LastWriteTimeUtc));
                 }
                 // Damaged, locked, taken by another window, or outside this workspace: leave it alone, show the rest.
                 catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException
@@ -72,7 +78,7 @@ public class DraftStore(IConfiguration config, IWebHostEnvironment env, Workspac
         {
             throw new IOException("The recovery copies could not be read.", e);
         }
-        return [.. drafts.Values];
+        return [.. drafts.Values.Select(d => d.Draft)];
     }
 
     /// <summary>Removes unsaved text left by a process that was killed while writing a draft.</summary>
@@ -114,12 +120,20 @@ public class DraftStore(IConfiguration config, IWebHostEnvironment env, Workspac
         }
     }
 
+    /// <summary>Removes our draft and the older ones it was served instead of, which would otherwise come back later.</summary>
     public void Delete(string absolutePath)
     {
         try
         {
             var file = OwnFile(Folder(), absolutePath);
             if (File.Exists(file)) File.Delete(file);
+            foreach (var (older, (served, written)) in _superseded)
+            {
+                if (served != file) continue;
+                // Written since: a new process got the same id, and this is its text.
+                if (File.Exists(older) && File.GetLastWriteTimeUtc(older) == written) File.Delete(older);
+                _superseded.TryRemove(older, out _);
+            }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {

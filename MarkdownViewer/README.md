@@ -103,7 +103,8 @@ saving asks first.
 - **Not encrypted**: the files hold your text and the document's full path as plain JSON.
 - **Removed** when you save, undo back to the saved text (not for recovered text), or discard the
   changes (close the tab or leave edit mode and confirm). Drafts for files outside the open folder
-  stay until their folder is opened again.
+  stay until their folder is opened again. If several windows crashed with unsaved text for the same
+  file, only the newest is recovered; the older ones are removed together with it.
 - **Known limits**: if another program blocks the removal twice in a row, discarded text can come back
   once at the next start. On Linux, when two unsaved files differ only in letter case (`a.md` and
   `A.md`), saving or discarding one can leave its recovery copy behind.

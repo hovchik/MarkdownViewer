@@ -523,6 +523,34 @@ public sealed class ApiTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Removing_a_draft_also_removes_the_older_ones_it_was_served_instead_of()
+    {
+        var store = _app.Services.GetRequiredService<DraftStore>();
+        store.IsLiveOwner = (id, _) => id == 1_000_000_004;
+        async Task<string> Leave(int processId, int minutesAgo)
+        {
+            (await SaveDraft("a.md", new { content = $"{processId}" })).EnsureSuccessStatusCode();
+            var file = GiveDraftTo(processId);
+            File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddMinutes(-minutesAgo));
+            return file;
+        }
+
+        var old = await Leave(1_000_000_001, 30);
+        var rewritten = await Leave(1_000_000_002, 20);
+        var live = await Leave(1_000_000_004, 40);
+        await Leave(1_000_000_003, 10);
+        Assert.Equal("1000000003", Assert.Single(await Drafts()).GetProperty("content").GetString());
+        Assert.True(File.Exists(old));
+        var newer = live.Replace("1000000004", "1000000005"); // its window crashed after ours was served
+        File.WriteAllText(newer, File.ReadAllText(live));
+        File.SetLastWriteTimeUtc(rewritten, DateTime.UtcNow); // another window got the same process id
+        Assert.Equal("1000000003", Assert.Single(await Drafts()).GetProperty("content").GetString());
+
+        (await _http.DeleteAsync(DraftUrl("a.md"))).EnsureSuccessStatusCode();
+        Assert.Equal(new[] { live, newer, rewritten }.Order(), Directory.GetFiles(DraftFolder).Order());
+    }
+
+    [Fact]
     public async Task Damaged_and_locked_drafts_do_not_hide_the_others()
     {
         (await SaveDraft("a.md", new { content = "good" })).EnsureSuccessStatusCode();
