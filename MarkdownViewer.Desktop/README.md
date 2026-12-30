@@ -91,15 +91,17 @@ keeps local paths of the build machine out of the files. The installer is writte
 What the installer does:
 
 - Installs for the current user only, without administrator rights, to
-  `%LOCALAPPDATA%\Programs\Markdown Viewer`, with a Start menu entry. 64-bit x86 Windows only.
+  `%LOCALAPPDATA%\Programs\Markdown Viewer` or another folder you choose on the first install, with a
+  Start menu entry and, if you tick it, a desktop icon. 64-bit x86 Windows only.
 - Offers **Markdown Viewer** under "Open with" for `.md`, `.markdown` and `.mdx`.
 - Is not signed, so Windows may warn before running it.
-- Does not make itself the default for `.md` and changes no default you have chosen. But where a
-  file type has no chosen or default program, Windows uses the only registered one and asks when
-  there are several. So `.mdx` files may start to open in Markdown Viewer if nothing else handles
-  them, and for `.markdown`, if one other program (such as VS Code) handles it, Windows may ask which
-  to use. Uninstalling undoes this.
+- With **Open .md, .markdown and .mdx files with Markdown Viewer** ticked, takes over the file types
+  that have no program yet. Windows lets only you replace a program you have chosen before, so the last
+  page offers to open Windows Settings, where you pick Markdown Viewer for each file type. On older
+  versions of Windows, search for the app or the file type there first.
+- Without that tick it changes no default you have chosen. But where a file type has no chosen or
+  default program, Windows uses the only registered one and asks when there are several.
 - Uninstalling (Windows Settings) is meant to remove the program and its registration and to leave
   your documents and drafts.
 
-Installing, upgrading and uninstalling have not been tested.
+Uninstalling has not been tested.
