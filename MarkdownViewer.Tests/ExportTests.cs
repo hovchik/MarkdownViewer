@@ -7,7 +7,7 @@ using Xunit;
 
 namespace MarkdownViewer.Tests;
 
-/// <summary>The export module on its own, with a simple render function instead of the one in app.js.</summary>
+/// <summary>Export through the menu, and the export module on its own with a simple render function instead of the one in app.js.</summary>
 public sealed class ExportTests : BrowserHarness
 {
     private static readonly byte[] Png = Convert.FromBase64String(
@@ -55,13 +55,32 @@ public sealed class ExportTests : BrowserHarness
     {
         await Export("exportHtml", markdown, name);
         await Until(Finished);
+        return await Downloaded();
+    }
+
+    private async Task<string> Downloaded()
+    {
         for (var i = 0; i < 100; i++)
         {
             var file = Directory.Exists(Downloads) ? Directory.GetFiles(Downloads, "*.html").SingleOrDefault() : null;
             if (file is not null && new FileInfo(file).Length > 0) return file;
             await Task.Delay(50);
         }
-        throw new Xunit.Sdk.XunitException($"Nothing was downloaded. {await Js("window.toasts.join()")}");
+        throw new Xunit.Sdk.XunitException($"Nothing was downloaded. {await Js("window.toasts?.join() ?? document.querySelector('#toast').textContent")}");
+    }
+
+    /// <summary>Picks "html" or "pdf" in the menu of the app.</summary>
+    private async Task ChooseExport(string format)
+    {
+        await Send("Browser.setDownloadBehavior", new { behavior = "allow", downloadPath = Downloads });
+        await Js($"document.querySelector('#export-btn').click(), document.querySelector('[data-format={format}]').click()");
+    }
+
+    private async Task Press(string key, int code)
+    {
+        var text = key == "Enter" ? "\r" : "";
+        await Send("Input.dispatchKeyEvent", new { type = "keyDown", key, windowsVirtualKeyCode = code, text });
+        await Send("Input.dispatchKeyEvent", new { type = "keyUp", key, windowsVirtualKeyCode = code });
     }
 
     /// <summary>Opens a page from disk, clicks everything in it, and returns what ran.</summary>
@@ -262,5 +281,172 @@ public sealed class ExportTests : BrowserHarness
         Assert.InRange(pages, 12, 30);
         Assert.Contains("(Part 60)", text); // in the outline
         Assert.Equal("0", await Js("document.querySelectorAll('.export').length")); // the browser itself reported the end
+    }
+
+    [EdgeFact]
+    public async Task The_menu_exports_a_document_as_it_looks_in_the_light_theme()
+    {
+        File.WriteAllBytes(Path.Combine(Root, "sub", "pic.png"), Png);
+        File.WriteAllText(Path.Combine(Root, "sub", "all.md"), """
+            # All
+
+            ```js
+            const x = "text";
+            ```
+
+            Inline $a^2$.
+
+            ```mermaid
+            flowchart LR
+              A[Start] --> B[End]
+            ```
+
+            | a | b |
+            |---|---|
+            | 1 | 2 |
+
+            ![A picture](pic.png)
+            """);
+        await Open("sub/all.md");
+        await Js("document.querySelector('[data-theme-id=dark]').click()");
+        const string fill = "getComputedStyle(document.querySelector('.mermaid .node rect')).fill";
+        await Until($"!!document.querySelector('.mermaid .node rect') && {fill} === 'rgb(31, 32, 32)'");
+
+        await ChooseExport("html");
+        var file = await Downloaded();
+        Assert.Equal("all.html", Path.GetFileName(file));
+        Assert.Equal("dark rgb(31, 32, 32) 0", await Js($"document.documentElement.dataset.theme + ' ' + {fill} + ' ' + document.querySelectorAll('.export').length"));
+
+        await Send("Page.navigate", new { url = new Uri(file).AbsoluteUri });
+        await Until("location.protocol === 'file:' && document.readyState === 'complete'");
+        Assert.Equal("rgb(215, 58, 73)", await Js("getComputedStyle(document.querySelector('.hljs-keyword')).color"));
+        Assert.Equal("true", await Js("!!document.querySelector('math msup') && !document.querySelector('.katex-html')"));
+        Assert.Equal("rgb(236, 236, 255)", await Js(fill));
+        Assert.Equal("StartEnd", await Js("[...document.querySelectorAll('.mermaid .nodeLabel')].map((el) => el.textContent).join('')"));
+        Assert.Equal("2", await Js("document.querySelectorAll('tbody td').length"));
+        Assert.Equal("data: 1", await Js("document.querySelector('img').src.slice(0, 5) + ' ' + document.querySelector('img').naturalWidth"));
+        Assert.Equal("rgb(253, 251, 247)", await Js("getComputedStyle(document.body).backgroundColor"));
+    }
+
+    [EdgeFact]
+    public async Task A_hostile_document_exported_from_the_menu_runs_nothing()
+    {
+        File.WriteAllText(Path.Combine(Root, "bad.md"), Hostile + """
+
+
+            [link](javascript:ran('markdown')) $\href{javascript:ran('math')}{x}$
+
+            ```mermaid
+            flowchart LR
+              A["<img src=x onerror=ran('label')>"] --> B
+              click B href "javascript:ran('diagram')"
+              click A call ran("callback")
+            ```
+            """);
+        await Open("bad.md");
+        await Until("!!document.querySelector('.mermaid svg') && !!document.querySelector('.katex')");
+        await ChooseExport("html");
+        var html = File.ReadAllText(await Downloaded());
+
+        Assert.Equal("", await WhatRuns(html));
+        Assert.Equal("kept true true", await Js("[document.querySelector('#kept').textContent, !!document.querySelector('.mermaid svg'), !!document.querySelector('.katex')].join(' ')"));
+        Assert.Equal("", await WhatRuns(WithoutCsp(html)));
+    }
+
+    [EdgeFact]
+    public async Task Exporting_unsaved_text_changes_nothing_and_survives_a_tab_switch()
+    {
+        File.WriteAllText(Path.Combine(Root, "long.md"), "# Long\n\n" + string.Concat(Enumerable.Repeat("text\n\n", 200)));
+        await Open("long.md");
+        await EditAndType();
+        await Until("document.querySelector('.doc:not([hidden]) .prose h1')?.textContent.includes('X')");
+        await Js("document.querySelector('.CodeMirror').CodeMirror.scrollTo(null, 1500)");
+        await Until("document.querySelector('.editor-pane__preview').scrollTop > 0");
+        await Task.Delay(300); // the synced scrolling comes to rest
+        const string state = """
+            JSON.stringify([document.querySelector('.CodeMirror').CodeMirror.getScrollInfo().top, document.querySelector('.editor-pane__preview').scrollTop,
+              document.querySelector('.CodeMirror').CodeMirror.getValue().length, document.documentElement.dataset.theme, window.hostDirty,
+              document.querySelector('#save-btn').disabled, document.querySelector('.tab__unsaved').hidden])
+            """;
+        var before = await Js(state);
+
+        await Js("window.print = () => { window.printed = document.querySelector('.export h1').textContent; }");
+        await ChooseExport("pdf");
+        await Until("!!window.printed");
+        Assert.Equal("LonXg", await Js("window.printed"));
+        await Send("Page.printToPDF", new { });
+        await Until("!document.querySelector('.export')");
+        await Task.Delay(300);
+        Assert.Equal(before, await Js(state));
+
+        await Js("window.hold = (url) => url === '/api/render'");
+        await ChooseExport("html");
+        await Until("window.held.length === 1");
+        await Js("location.hash = '#open=sub%2Fb.md'");
+        await Until("document.title.startsWith('b.md')");
+        await Js("window.hold = null, window.release()");
+        var file = await Downloaded();
+
+        Assert.Equal("long.html", Path.GetFileName(file));
+        Assert.Contains(">LonXg</h1>", File.ReadAllText(file));
+        Assert.StartsWith("# Long\n", File.ReadAllText(Path.Combine(Root, "long.md")));
+        await Js("document.querySelector('.tab__select').click()");
+        await Until("document.title.startsWith('long.md')");
+        await Task.Delay(300);
+        Assert.Equal(before, await Js(state));
+    }
+
+    [EdgeFact]
+    public async Task The_export_menu_works_by_keyboard_and_needs_a_document()
+    {
+        const string state = "[document.querySelector('#export-menu').hidden, document.querySelector('#export-btn').getAttribute('aria-expanded'), document.activeElement.textContent.trim() || document.activeElement.id].join()";
+        await Navigate();
+        await Until("document.readyState === 'complete' && !!document.querySelector('.tree-row')");
+        Assert.Equal("true", await Js("document.querySelector('#export-btn').disabled"));
+
+        await Open("a.md");
+        await Js("window.print = () => { window.printed = true; }, document.querySelector('#export-btn').focus()");
+        await Press("Enter", 13);
+        Assert.Equal("false,true,HTML file", await Js(state));
+        await Press("ArrowDown", 40);
+        Assert.Equal("false,true,Print / PDF", await Js(state));
+        await Press("ArrowDown", 40);
+        Assert.Equal("false,true,HTML file", await Js(state));
+        await Press("ArrowUp", 38);
+        Assert.Equal("false,true,Print / PDF", await Js(state));
+        await Press("Escape", 27);
+        Assert.Equal("true,false,export-btn", await Js(state));
+        await Press("Enter", 13);
+        await Press("Tab", 9);
+        Assert.Equal("true,false,theme-toggle-btn", await Js(state));
+
+        await Js("document.querySelector('#export-btn').click(), document.querySelector('#theme-toggle-btn').click()");
+        Assert.Equal("true false", await Js("document.querySelector('#export-menu').hidden + ' ' + document.querySelector('#theme-menu').hidden"));
+        await Js("document.querySelector('#export-btn').click()");
+        Assert.Equal("false true", await Js("document.querySelector('#export-menu').hidden + ' ' + document.querySelector('#theme-menu').hidden"));
+        await Press("End", 35);
+        await Press("Enter", 13);
+        await Until("window.printed === true");
+
+        await Js("document.querySelector('#export-btn').click(), document.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', ctrlKey: true }))");
+        await Until("document.querySelector('#export-btn').disabled");
+        Assert.Equal("true", await Js("document.querySelector('#export-menu').hidden"));
+    }
+
+    [EdgeFact]
+    public async Task A_printed_sequence_diagram_keeps_its_arrowheads()
+    {
+        File.WriteAllText(Path.Combine(Root, "seq.md"), "```mermaid\nsequenceDiagram\n  A->>B: Hi\n```\n");
+        await Open("seq.md");
+        await Until("!!document.querySelector('.mermaid marker')");
+        await Js("""
+            window.print = () => {
+              const [, id] = document.querySelector(".export .messageLine0").getAttribute("marker-end").match(/#([^)"]+)/);
+              window.printed = !!document.getElementById(id).closest(".export");
+            }
+            """);
+        await ChooseExport("pdf");
+        await Until("window.printed !== undefined");
+        Assert.Equal("true", await Js("window.printed"));
     }
 }
